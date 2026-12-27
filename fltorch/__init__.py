@@ -11,7 +11,7 @@ from .features import (
 from .laplacian import Derivatives, Jet, as_complex, forward_laplacian, forward_operator
 from .optim import DampedSystem, LevenbergMarquardt, StepInfo, WindowResult, fit_sequential
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BoundaryLayerFeatures",
