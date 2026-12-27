@@ -1,0 +1,1100 @@
+{
+ "environment": {
+  "python": "3.13.5",
+  "torch": "2.11.0+cu128",
+  "os": "Windows 11",
+  "cpu": "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz",
+  "threads": 8,
+  "date": "2026-12-27",
+  "cpu_load_percent": 2.0,
+  "gpu": "NVIDIA GeForce RTX 2080",
+  "cuda": "12.8",
+  "gpu_load_percent": 0.0,
+  "gpu_memory_used_mib": 726.0,
+  "width": 64,
+  "hidden_layers": 4,
+  "dtype": "float32"
+ },
+ "rows": [
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 1.9644000003609108,
+   "peak_mib": 3.5390777587890625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 2.201299999796902,
+   "peak_mib": 3.7617263793945312
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 5.401050002546981,
+   "peak_mib": 6.03125
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 4.772149999553221,
+   "peak_mib": 7.7656402587890625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "forward",
+   "ms": 6.054200002836296,
+   "peak_mib": 11.297126770019531
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 7.4827500011451775,
+   "peak_mib": 15.324714660644531
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 12.789549999070005,
+   "peak_mib": 14.273933410644531
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 11.889149998751236,
+   "peak_mib": 14.258323669433594
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.1887000002607238,
+   "peak_mib": 5.10943603515625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 3.6729000003106194,
+   "peak_mib": 3.7695388793945312
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.016399998770794,
+   "peak_mib": 10.0859375
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.340499999874737,
+   "peak_mib": 12.77349853515625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "forward",
+   "ms": 7.40859999859822,
+   "peak_mib": 16.36743927001953
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 13.388299998041475,
+   "peak_mib": 26.87207794189453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 14.918099997885292,
+   "peak_mib": 23.32129669189453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 13.884049998523551,
+   "peak_mib": 23.25885772705078
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.6224500015814556,
+   "peak_mib": 8.343994140625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 6.594099999347236,
+   "peak_mib": 3.7851638793945312
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 8.650100000522798,
+   "peak_mib": 18.2890625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 7.6502000010805205,
+   "peak_mib": 22.789306640625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "forward",
+   "ms": 10.273600000800798,
+   "peak_mib": 26.60181427001953
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 24.94950000073004,
+   "peak_mib": 50.06055450439453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 21.85375000044587,
+   "peak_mib": 41.50977325439453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 21.324000001186505,
+   "peak_mib": 41.26001739501953
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 5.547299999307143,
+   "peak_mib": 15.1884765625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 12.593699999342789,
+   "peak_mib": 3.8164138793945312
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 16.842600001837127,
+   "peak_mib": 35.0703125
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 14.46869999927003,
+   "peak_mib": 42.8212890625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "forward",
+   "ms": 19.853300000249874,
+   "peak_mib": 47.44556427001953
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 48.28039999847533,
+   "peak_mib": 96.81250762939453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 43.733499998779735,
+   "peak_mib": 78.26172637939453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 40.45069999847328,
+   "peak_mib": 77.26270294189453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 14.319200001409627,
+   "peak_mib": 30.37890625
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 24.822999999742024,
+   "peak_mib": 3.8789138793945312
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 33.93264999976964,
+   "peak_mib": 70.1328125
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 31.983150000087335,
+   "peak_mib": 82.88671875
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "forward",
+   "ms": 39.38480000033451,
+   "peak_mib": 90.63306427001953
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 97.3803000015323,
+   "peak_mib": 191.81641387939453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 91.06059999976424,
+   "peak_mib": 153.26563262939453
+  },
+  {
+   "device": "cpu",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 86.07164999921224,
+   "peak_mib": 149.26953887939453
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.2535999996762257,
+   "peak_mib": 3.53955078125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 2.9634500006068265,
+   "peak_mib": 3.7626953125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.353249998937827,
+   "peak_mib": 6.03125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.790100000012899,
+   "peak_mib": 7.76611328125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "forward",
+   "ms": 5.631500000163214,
+   "peak_mib": 11.29833984375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 9.121099999902071,
+   "peak_mib": 15.32958984375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.845800000126474,
+   "peak_mib": 14.27490234375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 2,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.828450002416503,
+   "peak_mib": 14.259765625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.1913499986112583,
+   "peak_mib": 5.85986328125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 4.890300000624848,
+   "peak_mib": 3.7705078125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.316000002698274,
+   "peak_mib": 10.0859375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.7730499993340345,
+   "peak_mib": 12.77392578125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "forward",
+   "ms": 5.604049998510163,
+   "peak_mib": 17.11865234375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 15.501399997447152,
+   "peak_mib": 26.916015625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.760800000454765,
+   "peak_mib": 23.322265625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 4,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.860599999839906,
+   "peak_mib": 23.26025390625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.2122499976831023,
+   "peak_mib": 8.34423828125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 8.782099999734783,
+   "peak_mib": 3.7861328125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.302149999100948,
+   "peak_mib": 18.2890625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.769000003056135,
+   "peak_mib": 22.78955078125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "forward",
+   "ms": 5.574050001087016,
+   "peak_mib": 26.60302734375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 28.212800001711003,
+   "peak_mib": 50.2763671875
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.765200001216726,
+   "peak_mib": 41.5107421875
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 8,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.836999998398824,
+   "peak_mib": 41.26123046875
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.2432499972637743,
+   "peak_mib": 15.1884765625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 16.64994999919145,
+   "peak_mib": 3.8173828125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.295049999607727,
+   "peak_mib": 35.0703125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.779099999926984,
+   "peak_mib": 42.8212890625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "forward",
+   "ms": 5.578299998887815,
+   "peak_mib": 47.44677734375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 54.25200000172481,
+   "peak_mib": 97.7470703125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.743200001044897,
+   "peak_mib": 78.2626953125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 16,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.79150000118534,
+   "peak_mib": 77.263671875
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.2376500000973465,
+   "peak_mib": 30.37890625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 32.48610000082408,
+   "peak_mib": 3.8798828125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.287799998972332,
+   "peak_mib": 70.1328125
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.7524000003468245,
+   "peak_mib": 82.88671875
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "forward",
+   "ms": 5.536199998459779,
+   "peak_mib": 90.63427734375
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 106.99045000001206,
+   "peak_mib": 195.6884765625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.69209999757004,
+   "peak_mib": 153.2666015625
+  },
+  {
+   "device": "cuda",
+   "points": 1024,
+   "d": 32,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.796850000086124,
+   "peak_mib": 149.2705078125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 2.667700000529294,
+   "peak_mib": 56.62548828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 2.9837500005669426,
+   "peak_mib": 60.1884765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.25459999719169,
+   "peak_mib": 96.5
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 5.720100001781248,
+   "peak_mib": 124.25048828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "train",
+   "method": "forward",
+   "ms": 7.289199998922413,
+   "peak_mib": 180.75146484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 9.743999999045627,
+   "peak_mib": 244.54833984375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 13.561899997512228,
+   "peak_mib": 228.37646484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 2,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 12.914349999846308,
+   "peak_mib": 228.126953125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 3.4959500007971656,
+   "peak_mib": 81.75048828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 4.899949999526143,
+   "peak_mib": 60.3134765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 6.3838500009296695,
+   "peak_mib": 161.375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 6.114849998994032,
+   "peak_mib": 204.37548828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "train",
+   "method": "forward",
+   "ms": 9.655550000388757,
+   "peak_mib": 261.87646484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 16.998700000840472,
+   "peak_mib": 429.923828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 16.1105499992118,
+   "peak_mib": 373.126953125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 4,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 15.427099999214988,
+   "peak_mib": 372.12744140625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 5.22225000167964,
+   "peak_mib": 133.50048828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 8.735600000363775,
+   "peak_mib": 60.5634765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 8.242899999459041,
+   "peak_mib": 292.625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 8.062200000495068,
+   "peak_mib": 364.62548828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "train",
+   "method": "forward",
+   "ms": 14.510299999528797,
+   "peak_mib": 425.62646484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 31.511650000538793,
+   "peak_mib": 803.6748046875
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 22.31979999851319,
+   "peak_mib": 664.1279296875
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 8,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 22.509200000058627,
+   "peak_mib": 660.12841796875
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 8.66659999883268,
+   "peak_mib": 243.0009765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 16.353900002286537,
+   "peak_mib": 61.0634765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 14.286850000644336,
+   "peak_mib": 561.125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 14.107499999227002,
+   "peak_mib": 685.1259765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "train",
+   "method": "forward",
+   "ms": 24.201199998060474,
+   "peak_mib": 759.12646484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 60.64500000138651,
+   "peak_mib": 1563.1767578125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 39.1694500012818,
+   "peak_mib": 1252.1298828125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 16,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 39.42585000004328,
+   "peak_mib": 1236.130859375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "forward",
+   "ms": 15.803649999725167,
+   "peak_mib": 486.00390625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "autograd",
+   "ms": 31.5992499999993,
+   "peak_mib": 62.0634765625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_hessian",
+   "ms": 26.869299999816576,
+   "peak_mib": 1122.125
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "evaluate",
+   "method": "func_fwdrev",
+   "ms": 26.7172500025481,
+   "peak_mib": 1326.12890625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "train",
+   "method": "forward",
+   "ms": 43.90790000252309,
+   "peak_mib": 1450.12646484375
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "train",
+   "method": "autograd",
+   "ms": 119.45530000230065,
+   "peak_mib": 3130.1806640625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "train",
+   "method": "func_hessian",
+   "ms": 74.17739999982587,
+   "peak_mib": 2452.1337890625
+  },
+  {
+   "device": "cuda",
+   "points": 16384,
+   "d": 32,
+   "mode": "train",
+   "method": "func_fwdrev",
+   "ms": 73.96924999920884,
+   "peak_mib": 2388.1376953125
+  }
+ ]
+}
