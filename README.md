@@ -103,7 +103,7 @@ The `P × P` and Woodbury steps are required to agree to the same tolerance at m
 
 ## Benchmarks
 
-Intel i7-9700K (8 threads), NVIDIA RTX 2080 8 GB, Windows 11, Python 3.13.5, PyTorch 2.11.0+cu128, with 1 to 16 % background CPU load and an idle GPU before each run. All numbers are measured by [`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py). Raw data and the remaining tables are in [`benchmarks/results/tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md).
+Intel i7-9700K (8 threads), NVIDIA RTX 2080 8 GB, Windows 11, Python 3.13.5, PyTorch 2.11.0+cu128. All numbers are measured by [`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py). Raw data and the remaining tables are in [`benchmarks/results/tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md).
 
 ### Laplacian
 
