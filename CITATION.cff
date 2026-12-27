@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it as below."
+type: software
+title: "forward-laplacian-torch"
+abstract: "Forward-mode Laplacians and adaptively damped Gauss-Newton / Levenberg-Marquardt optimisation for second-order PDEs and PINNs in PyTorch."
+version: "0.1.0"
+date-released: "2026-12-27"
+license: MIT
+repository-code: "https://github.com/PinnSpace/forward-laplacian-torch"
+authors:
+  - family-names: "Gården"
+    given-names: "Ole Morten"
+keywords:
+  - pytorch
+  - forward-laplacian
+  - pinn
+  - pde
+  - levenberg-marquardt
+  - gauss-newton
+  - schrodinger

@@ -9,7 +9,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "PinnSpace" }]
+authors = [{ name = "Ole Morten Gården" }]
 keywords = ["pytorch", "laplacian", "pinn", "pde", "levenberg-marquardt", "gauss-newton", "schrodinger"]
 classifiers = [
     "Development Status :: 4 - Beta",
