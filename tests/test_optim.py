@@ -147,6 +147,212 @@ def test_exact_and_woodbury_network_steps_agree(n, activation, is_complex, devic
     assert rel(ends[0], ends[1]) < TOL
 
 
+@pytest.mark.parametrize("shape", [(900, 600), (600, 900)])
+@pytest.mark.parametrize("scaled", [True, False])
+@pytest.mark.parametrize("damping", [1e2, 1e-1, 1e-4, 1e-7])
+def test_mixed_precision_matches_svd(shape, scaled, damping, device):
+    """Singular values over three decades: ``float32`` alone would not resolve the damping."""
+    k = min(shape)
+    U, _ = torch.linalg.qr(torch.randn(shape[0], k, device=device))
+    V, _ = torch.linalg.qr(torch.randn(shape[1], k, device=device))
+    J, r = (U * torch.logspace(1, -2, k, device=device)) @ V.mT, torch.randn(shape[0], device=device)
+    D = 10 ** (torch.rand(shape[1], device=device) - 0.5) if scaled else None
+    system = fl.DampedSystem(J, r, D, mixed_precision=True)
+    step, predicted = system.solve(damping)
+    assert system._mixed is not None  # it did not fall back to float64
+    double, predicted64 = fl.DampedSystem(J, r, D, mixed_precision=False).solve(damping)
+    assert rel(step, _svd_step(J, r, D, damping)) < TOL
+    assert rel(step, double) < TOL
+    assert abs(predicted - predicted64) < TOL * (r @ r).item()
+
+
+def test_mixed_precision_falls_back(device):
+    """Exactly singular and nearly undamped: ``float32`` gives up, ``float64`` takes over."""
+    J, r = torch.randn(700, 20, device=device) @ torch.randn(20, 600, device=device), torch.ones(700)
+    r = r.to(device)
+    system = fl.DampedSystem(J, r, method="exact", mixed_precision=True)
+    solved = system.solve(1e-9)
+    reference = fl.DampedSystem(J, r, method="exact", mixed_precision=False).solve(1e-9)
+    assert (solved is None) == (reference is None)
+    if solved is not None:
+        assert abs(solved[1] - reference[1]) < 1e-6 * (r @ r).item()
+    zero = fl.DampedSystem(torch.zeros_like(J), r, method="exact", mixed_precision=True)
+    assert zero.solve(1.0)[0].abs().max() == 0
+
+
+def _chunk_problem(device, kind):
+    """A network and closures ``(whole, chunks)`` for the same residual blocks."""
+    net = fl.mlp([2, 8, 8, 2]).to(device)
+    x, xb = torch.rand(301, 2).to(device), torch.rand(45, 2).to(device)  # the same on every device
+
+    def pde(z):
+        f, g, lap = fl.forward_laplacian(net, z, dims=[0], complex_output=kind != "real")
+        return (g[..., 1] if kind == "real" else 1j * g[..., 1]) + 0.5 * lap - z[:, :1]
+
+    def boundary(z):
+        return 3.0 * net(z) - 1.0
+
+    if kind != "blocks":
+        return net, lambda: pde(x), lambda: (pde(z) for z in x.split(64))  # the last has 45 rows
+
+    def chunks():  # different sizes per block, and blocks missing from some chunks
+        yield {"pde": pde(x[:100])}
+        yield {"bc": boundary(xb[:7]), "pde": pde(x[100:117])}
+        yield {"pde": pde(x[117:]), "bc": boundary(xb[7:44])}
+        yield {"bc": boundary(xb[44:]), "pde": pde(x[:0])}
+
+    return net, lambda: {"pde": pde(x), "bc": boundary(xb)}, chunks
+
+
+def _run_from(net, start, step, closure, **options):
+    net.load_state_dict(start)
+    opt = fl.LevenbergMarquardt(net, **options)
+    info = getattr(opt, step)(closure)
+    return info, torch.cat([(p - start[k]).reshape(-1) for k, p in net.state_dict().items()])
+
+
+@pytest.mark.parametrize("kind", ["real", "complex", "blocks"])
+@pytest.mark.parametrize("scaling", ["identity", "marquardt"])
+@pytest.mark.parametrize("jacobian", ["auto", "autograd"])
+def test_chunked_step_equals_step(kind, scaling, jacobian, device):
+    net, whole, chunks = _chunk_problem(device, kind)
+    start = {k: v.clone() for k, v in net.state_dict().items()}
+    options = dict(damping=1e-2, scaling=scaling, solver="exact", jacobian=jacobian)
+    a, da = _run_from(net, start, "step", whole, **options)
+    b, db = _run_from(net, start, "step_chunked", chunks, **options)
+    assert a.accepted and b.accepted and a.trials == b.trials
+    assert rel(db, da) < TOL
+    for x, y in zip(a, b, strict=True):
+        assert abs(x - y) <= TOL * abs(x)
+
+
+@pytest.mark.parametrize("kind", ["real", "complex", "blocks"])
+def test_chunked_step_equals_step_after_rejections(kind, device):
+    """An oscillating residual makes the first, weakly damped, trials overshoot."""
+    net, whole, chunks = _chunk_problem(device, kind)
+
+    def folded(out):
+        if isinstance(out, dict):
+            return {k: folded(v) for k, v in out.items()}
+        return torch.sin(4 * out.real) + 0.1 * out
+
+    start = {k: v.clone() for k, v in net.state_dict().items()}
+    options = dict(damping=1e-4, solver="exact")
+    a, da = _run_from(net, start, "step", lambda: folded(whole()), **options)
+    b, db = _run_from(net, start, "step_chunked", lambda: map(folded, chunks()), **options)
+    assert a.accepted and b.accepted and a.trials == b.trials > 1
+    assert rel(db, da) < TOL
+    assert abs(a.loss - b.loss) < TOL * a.loss
+    # The next damping depends on the difference of two nearly equal losses.
+    assert abs(a.damping - b.damping) < 1e-9 * a.damping
+
+
+@pytest.mark.parametrize("kind", ["real", "complex", "blocks"])
+def test_chunked_step_restores_parameters_when_all_trials_fail(kind, device):
+    net, whole, chunks = _chunk_problem(device, kind)
+    before = {k: v.clone() for k, v in net.state_dict().items()}
+
+    def spoil(out):  # finite at the starting point only
+        moved = any(not torch.equal(before[k], v) for k, v in net.state_dict().items())
+        factor = float("nan") if moved else 1.0
+        return {k: factor * v for k, v in out.items()} if isinstance(out, dict) else factor * out
+
+    options = dict(damping=1e-2, max_trials=4, solver="exact")
+    a, da = _run_from(net, before, "step", lambda: spoil(whole()), **options)
+    b, db = _run_from(net, before, "step_chunked", lambda: map(spoil, chunks()), **options)
+    assert not a.accepted and not b.accepted and a.trials == b.trials == 4
+    assert a.damping == b.damping and abs(a.loss - b.loss) < TOL * a.loss
+    assert da.abs().max() == 0 and db.abs().max() == 0
+
+
+def test_chunked_step_follows_a_change_of_points():
+    """The remembered block sizes must not leak into a step on another set of points."""
+    net = fl.mlp([1, 8, 1])
+    x, y = torch.rand(80, 1), torch.rand(33, 1)
+
+    def closures(z, size):
+        def f(c):
+            return [net(c) - torch.sin(5 * c), (net(c[:3]) - 1.0)]
+
+        def chunks():
+            for c in z.split(size):
+                yield [net(c) - torch.sin(5 * c)]
+            yield [z[:0], net(z[:3]) - 1.0]
+
+        return (lambda: f(z)), chunks
+
+    opt = fl.LevenbergMarquardt(net, solver="exact")
+    opt.step_chunked(closures(x, 32)[1])
+    start, state = {k: v.clone() for k, v in net.state_dict().items()}, opt.state_dict()
+    for z in (y, torch.cat([x, y])):  # fewer and more points than before
+        whole, chunks = closures(z, 25)
+        net.load_state_dict(start)
+        opt.load_state_dict(state)
+        b, db = opt.step_chunked(chunks), stack_residuals([p.detach() for p in net.parameters()])
+        net.load_state_dict(start)
+        opt.load_state_dict(state)
+        a, da = opt.step(whole), stack_residuals([p.detach() for p in net.parameters()])
+        assert rel(db, da) < TOL
+        assert abs(a.loss - b.loss) < TOL * a.loss and a.previous_loss == pytest.approx(b.previous_loss)
+
+
+def test_chunked_step_bad_arguments():
+    net, x = fl.mlp([1, 4, 1]), torch.ones(6, 1)
+    opt = fl.LevenbergMarquardt(net)
+    with pytest.raises(ValueError, match="P x P"):
+        fl.LevenbergMarquardt(net, solver="woodbury").step_chunked(lambda: [net(x)])
+    with pytest.raises(ValueError, match="no points"):
+        opt.step_chunked(lambda: [])
+    with pytest.raises(ValueError, match="leading axis"):
+        opt.step_chunked(lambda: [net(x).sum()])
+    with pytest.raises(FloatingPointError):
+        opt.step_chunked(lambda: [net(x) * float("inf")])
+    sizes = iter(range(1, 9))
+    with pytest.raises(ValueError, match="differs between calls"):
+        opt.step_chunked(lambda: [net(torch.ones(next(sizes), 1))])
+
+
+def test_chunked_step_rejects_or_replaces_the_layerwise_jacobian():
+    """Rows that mix points are caught in any chunk of the first step, not only in the first."""
+    net, x = fl.mlp([1, 6, 1]), torch.randn(20, 1)
+
+    def chunks():
+        yield net(x[:10]) - x[:10]
+        u = net(x[10:])
+        yield u - u.mean()
+
+    with pytest.raises(RuntimeError, match="disagrees with autograd"):
+        fl.LevenbergMarquardt(net, jacobian="layerwise").step_chunked(chunks)
+    start = {k: v.clone() for k, v in net.state_dict().items()}
+    with pytest.warns(UserWarning, match="autograd Jacobian"):
+        a, da = _run_from(net, start, "step_chunked", chunks, damping=1e-1)
+    b, db = _run_from(
+        net, start, "step", lambda: torch.cat(list(chunks())), damping=1e-1, jacobian="autograd"
+    )
+    assert rel(da, db) < TOL and a.accepted and b.accepted
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
+def test_chunked_step_saves_memory():
+    net = fl.mlp([2, 16, 16, 1]).cuda()
+    x = torch.rand(16384, 2, device="cuda")
+
+    def f(z):
+        return fl.forward_laplacian(net, z).lap - 1.0
+
+    def peak(run):
+        run()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        run()
+        return torch.cuda.max_memory_allocated() - base
+
+    opt = fl.LevenbergMarquardt(net)
+    dense = peak(lambda: opt.step(lambda: f(x)))
+    chunked = peak(lambda: opt.step_chunked(lambda: map(f, x.split(1024))))
+    assert chunked < dense / 5
+
+
 def _poisson(net, n=64):
     x = torch.linspace(0, 1, n).unsqueeze(1)
     ends = torch.tensor([[0.0], [1.0]])

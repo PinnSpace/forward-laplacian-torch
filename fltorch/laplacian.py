@@ -74,6 +74,11 @@ class _Metric:
 
     def square(self, t: Tensor) -> Tensor:
         t = self._select(t)
+        plain = self.matrix is None and self.weights is None and not t.is_complex()
+        if plain and t.is_cuda and not torch.is_grad_enabled():
+            # Saves the temporary t * t; slower on the CPU. Not for building a graph, since
+            # higher derivatives of the norm are wrong where it vanishes.
+            return torch.linalg.vector_norm(t, dim=0).square()
         return (t * self._apply(t)).sum(0)
 
     def add_square_vjp(self, out: Tensor, t: Tensor, c: Tensor) -> None:
@@ -126,6 +131,35 @@ class _Elementwise(torch.autograd.Function):
         out[0] += d2 * (g[1:] * x[1:]).sum(0) + d3 * g_lap * metric.square(t)
         metric.add_square_vjp(out[1:-1], t, d2 * g_lap)
         return out, None, None, None, None
+
+
+class _Linear(torch.autograd.Function):
+    """``F.linear`` on all channels, with the bias added to the value channel only.
+
+    Autograd's own backward of that update makes an extra pass over every channel.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x, weight, bias):
+        out = F.linear(x, weight)
+        out[0] += bias
+        return out
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(*inputs[:2])
+
+    @staticmethod
+    def backward(ctx, g):
+        x, weight = ctx.saved_tensors
+        need_x, need_weight, need_bias = ctx.needs_input_grad
+        return (
+            g @ weight if need_x else None,
+            g.reshape(-1, g.shape[-1]).mT @ x.reshape(-1, x.shape[-1]) if need_weight else None,
+            g[0].reshape(-1, g.shape[-1]).sum(0) if need_bias else None,
+        )
 
 
 class Jet:
@@ -190,13 +224,9 @@ class Jet:
         return self._new(torch.cat([f.unsqueeze(0), rest[:-1], lap.unsqueeze(0)]))
 
     def linear(self, weight: Tensor, bias: Tensor | None = None) -> Jet:
-        out = F.linear(self.data, weight)
-        if bias is not None:
-            # Padding avoids the extra copy that backward through an update of out[0] makes.
-            shape = (1,) * (out.ndim - 2) + (bias.numel(),)
-            pad = bias.new_zeros(out.shape[0] - 1, *shape)
-            out = out.add_(torch.cat([bias.view(1, *shape), pad]))
-        return self._new(out)
+        if bias is None:
+            return self._new(F.linear(self.data, weight))
+        return self._new(_Linear.apply(self.data, weight, bias))
 
     def __add__(self, other) -> Jet:
         if isinstance(other, Jet):
@@ -431,7 +461,7 @@ def as_complex(out):
     data = out.data if isinstance(out, Jet) else out
     if data.shape[-1] % 2:
         raise ValueError(f"need an even number of channels, got {data.shape[-1]}")
-    z = torch.view_as_complex(data.reshape(*data.shape[:-1], -1, 2).contiguous())
+    z = torch.view_as_complex(data.reshape(*data.shape[:-1], data.shape[-1] // 2, 2).contiguous())
     return out._new(z) if isinstance(out, Jet) else z
 
 

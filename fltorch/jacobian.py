@@ -73,6 +73,10 @@ class LinearTape:
             h.remove()
         self._handles = []
 
+    def clear(self) -> None:
+        """Drop the recorded calls and the graph they keep alive."""
+        self._records.clear()
+
     def _hook(self, module, args, out) -> None:
         x = args[0]
         if isinstance(x, Jet):

@@ -2,6 +2,7 @@
 
     python benchmarks/bench.py derivatives   # Laplacian time and peak memory over d
     python benchmarks/bench.py lm-step       # P x P against Woodbury step time
+    python benchmarks/bench.py chunked       # step against step_chunked, time and memory
     python benchmarks/bench.py convergence   # Levenberg-Marquardt against Adam
     python benchmarks/bench.py report        # tables and figures from results/
 
@@ -237,6 +238,48 @@ def bench_lm_step(args) -> None:
     save("lm_step", env, rows)
 
 
+def bench_chunked(args) -> None:
+    """One full step on N points, with the whole Jacobian and in chunks of 1024 points."""
+    env, rows = environment(), []
+    torch.set_default_dtype(torch.float64)
+    for device in args.devices:
+        for n in (4096, 16384, 32768):
+            for width in (32, 48):
+                torch.manual_seed(0)
+                net = fl.mlp([4, width, width, 1]).to(device)
+                x, _ = helmholtz_4d.sample(n, 1, device)
+                start = {k: v.clone() for k, v in net.state_dict().items()}
+
+                def residual(z, net=net):
+                    return fl.forward_laplacian(net, z, grad=False).lap + 1.0
+
+                calls = {
+                    "step": lambda x=x, f=residual: f(x),
+                    "step_chunked": lambda x=x, f=residual: map(f, x.split(1024)),
+                }
+                results = {}
+                for name, closure in calls.items():
+                    net.load_state_dict(start)
+                    opt = fl.LevenbergMarquardt(net)
+                    state = opt.state_dict()
+
+                    def run(opt=opt, net=net, state=state, start=start, closure=closure, name=name):
+                        net.load_state_dict(start)
+                        opt.load_state_dict(state)
+                        return getattr(opt, name)(closure)
+
+                    loss = run().loss
+                    ms, mib = 1e3 * timed(run, device, 0.5, 3), peak_memory(run, device) / 2**20
+                    results[name] = loss
+                    rows.append(
+                        dict(device=device, points=n, params=opt.num_params, method=name, ms=ms, peak_mib=mib)
+                    )
+                    print(rows[-1], flush=True)
+                if abs(results["step"] - results["step_chunked"]) > 1e-9 * results["step"]:
+                    raise RuntimeError(f"steps disagree: {results}")
+    save("chunked", env, rows)
+
+
 PROBLEMS = {
     "helmholtz-4d": dict(steps=150, seeds=3, device="cuda"),
     "schrodinger-1d": dict(steps=60, seeds=3, device="cpu"),
@@ -400,6 +443,15 @@ def report(_args) -> None:
                 f"{a['jacobian_ms']:.1f} | "
                 f"{a['solve_ms']:.1f} | {b['solve_ms']:.1f} |"
             )
+    if data := load("chunked"):
+        lines += [
+            "\n**Chunked LM step, 1024 points per chunk** (ms / peak MiB)\n",
+            "| device | P | N | step | step_chunked |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for a, b in zip(data["rows"][::2], data["rows"][1::2], strict=True):
+            cells = " | ".join(f"{c['ms']:.0f} / {c['peak_mib']:.0f}" for c in (a, b))
+            lines.append(f"| {a['device'].upper()} | {a['params']} | {a['points']} | {cells} |")
     datasets = {p: d for p in PROBLEMS if (d := load(f"convergence_{p}"))}
     if datasets:
         lines += [
@@ -434,7 +486,7 @@ def report(_args) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("derivatives", "lm-step", "convergence", "report"))
+    p.add_argument("command", choices=("derivatives", "lm-step", "chunked", "convergence", "report"))
     default = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
     p.add_argument("--devices", nargs="+", default=default)
     p.add_argument("--problems", nargs="+", default=list(PROBLEMS), choices=list(PROBLEMS))
@@ -444,6 +496,7 @@ def main() -> None:
     commands = {
         "derivatives": bench_derivatives,
         "lm-step": bench_lm_step,
+        "chunked": bench_chunked,
         "convergence": bench_convergence,
         "report": report,
     }
