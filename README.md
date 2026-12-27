@@ -13,6 +13,12 @@ Second-order PDE operators and second-order optimisation for small PyTorch netwo
 ## Installation
 
 ```bash
+pip install forward-laplacian-torch
+```
+
+Or directly from GitHub:
+
+```bash
 pip install git+https://github.com/PinnSpace/forward-laplacian-torch
 ```
 
