@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 from torch import Tensor, nn
@@ -33,10 +33,12 @@ class Sin(nn.Module):
         return torch.sin(x if self.omega == 1 else self.omega * x)
 
 
-_ACTIVATIONS = {"tanh": nn.Tanh, "silu": nn.SiLU, "gelu": nn.GELU, "sin": Sin}
+_ACTIVATIONS = {"tanh": nn.Tanh, "silu": nn.SiLU, "gelu": nn.GELU, "mish": nn.Mish, "sin": Sin}
+
+Activation = str | Callable[[], nn.Module] | nn.Module
 
 
-def mlp(sizes: Sequence[int], activation: str = "tanh") -> nn.Sequential:
+def mlp(sizes: Sequence[int], activation: Activation = "tanh") -> nn.Sequential:
     """A plain MLP; ``mlp([2, 64, 64, 1])`` has two hidden layers of width 64."""
     if len(sizes) < 2:
         raise ValueError("sizes needs at least an input and an output width")
@@ -46,10 +48,22 @@ def mlp(sizes: Sequence[int], activation: str = "tanh") -> nn.Sequential:
     return nn.Sequential(*layers[:-1])
 
 
-def _activation(name: str) -> nn.Module:
-    if name not in _ACTIVATIONS:
-        raise ValueError(f"unknown activation {name!r}; choose from {sorted(_ACTIVATIONS)}")
-    return _ACTIVATIONS[name]()
+def _activation(name: Activation) -> nn.Module:
+    if isinstance(name, str):
+        if name not in _ACTIVATIONS:
+            raise ValueError(f"unknown activation {name!r}; choose from {sorted(_ACTIVATIONS)}")
+        return _ACTIVATIONS[name]()
+    if isinstance(name, nn.Module):
+        return name
+    if callable(name):
+        module = name()
+        if not isinstance(module, nn.Module):
+            raise TypeError(f"activation callable must return an nn.Module, got {type(module)!r}")
+        return module
+    raise TypeError(
+        f"activation must be a name in {sorted(_ACTIVATIONS)}, an nn.Module class/instance, "
+        f"or a zero-argument callable; got {name!r}"
+    )
 
 
 def _dense(a: int, b: int) -> nn.Linear:
@@ -67,7 +81,7 @@ class ModifiedMLP(nn.Module):
     hidden layers of equal width.
     """
 
-    def __init__(self, sizes: Sequence[int], activation: str = "tanh"):
+    def __init__(self, sizes: Sequence[int], activation: Activation = "tanh"):
         super().__init__()
         if len(sizes) < 3 or len(set(sizes[1:-1])) != 1:
             raise ValueError("sizes needs an input, one or more equal hidden widths, and an output")

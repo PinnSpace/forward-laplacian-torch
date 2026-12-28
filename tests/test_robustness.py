@@ -1488,3 +1488,17 @@ def test_inexact_mixed_solver_that_does_not_converge_falls_back(monkeypatch, dev
     system = fl.DampedSystem(J, r, mixed_precision=True, tolerance=1e-3)
     assert _rel(system.solve(1e-3)[0], exact) < 1e-11
     assert system._mixed is None and len(levels) == 2
+
+
+def test_mlp_and_modified_mlp_accept_module_activations():
+    x = torch.randn(8, 3, dtype=torch.float64)
+    for act in ("mish", fl.Sin, nn.Tanh, fl.Sin(2.0), lambda: fl.Sin(3.0)):
+        net = fl.mlp([3, 8, 8, 1], activation=act).double()
+        mod = fl.ModifiedMLP([3, 8, 8, 1], activation=act).double()
+        for m in (net, mod):
+            v, g, lap = fl.forward_laplacian(m, x)
+            assert v.shape == (8, 1) and g.shape == (8, 1, 3) and lap.shape == (8, 1)
+    with pytest.raises(TypeError):
+        fl.mlp([3, 8, 1], activation=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        fl.mlp([3, 8, 1], activation=lambda: "not a module")  # type: ignore[arg-type, return-value]
