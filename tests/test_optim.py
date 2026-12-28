@@ -1,5 +1,4 @@
 import math
-import warnings
 
 import pytest
 import torch
@@ -164,6 +163,34 @@ def test_mixed_precision_matches_svd(shape, scaled, damping, device):
     assert rel(step, _svd_step(J, r, D, damping)) < TOL
     assert rel(step, double) < TOL
     assert abs(predicted - predicted64) < TOL * (r @ r).item()
+
+
+@pytest.mark.parametrize("damping", [1e-1, 1e-4])
+def test_tolerance_controls_the_error_of_the_step(damping, device):
+    J = torch.randn(900, 600, device=device) @ torch.diag(torch.logspace(0, -2, 600, device=device))
+    r = torch.randn(900, device=device)
+    exact, best = fl.DampedSystem(J, r, mixed_precision=False).solve(damping)
+    errors = []
+    for tol in (1e-1, 1e-3, 1e-6):
+        step, predicted = fl.DampedSystem(J, r, mixed_precision=True, tolerance=tol).solve(damping)
+        e = step - exact  # the error of conjugate gradients is measured in the norm of the system
+        energy = ((J @ e).square().sum() + damping * e @ e) / (
+            (J @ exact).square().sum() + damping * exact @ exact
+        )
+        errors.append(energy.sqrt().item())
+        assert errors[-1] < 10 * tol
+        assert predicted > 0.9 * best
+    assert errors == sorted(errors, reverse=True)
+
+
+def test_inexact_steps_train_a_float32_network(device):
+    net = fl.mlp([1, 24, 24, 1]).float().to(device)
+    x = torch.linspace(0, 1, 800, device=device, dtype=torch.float32).unsqueeze(1)
+    opt = fl.LevenbergMarquardt(net, mixed_precision=True, tolerance=1e-2)
+    infos = [opt.step(lambda: net(x) - torch.sin(6 * x)) for _ in range(40)]
+    assert infos[-1].loss < 1e-6 * infos[0].previous_loss
+    with pytest.raises(ValueError, match="tolerance"):
+        fl.LevenbergMarquardt(net, tolerance=1.0)
 
 
 def test_mixed_precision_falls_back(device):
@@ -453,29 +480,66 @@ def test_falls_back_when_rows_mix_points():
     assert opt.step(mixing).accepted
 
 
-def test_learnable_coefficient_uses_fallback():
-    class Inverse(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.net, self.kappa = fl.mlp([1, 12, 1]), nn.Parameter(torch.tensor(1.0))
+class Inverse(nn.Module):
+    """A network with an unknown coefficient, and one that enters nonlinearly."""
 
-        def forward(self, x):
-            return self.net(x)
+    def __init__(self):
+        super().__init__()
+        self.net, self.kappa = fl.mlp([1, 12, 1]), nn.Parameter(torch.tensor(1.0))
+        self.shift = nn.Parameter(torch.tensor([0.0, 0.1]))
 
-    model = Inverse()
-    x = torch.linspace(0, 1, 40).unsqueeze(1)
+    def forward(self, x):
+        return self.net(x)
+
+
+def test_learnable_coefficients_keep_the_fast_jacobian(device):
+    model = Inverse().to(device)
+    x = torch.linspace(0, 1, 40, device=device).unsqueeze(1)
     data, kappa = torch.sin(math.pi * x), 2.5
 
     def residual():
         u, _, lap = fl.forward_laplacian(model, x)
-        return [model.kappa * lap + kappa * math.pi**2 * data, 10 * (u - data)]
+        pde = model.kappa * lap + kappa * math.pi**2 * data * torch.exp(model.shift[0] * x)
+        return [pde + model.shift[1] ** 2, 10 * (u - data)]
 
-    opt = fl.LevenbergMarquardt(model)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for _ in range(40):
-            opt.step(residual)
+    opt = fl.LevenbergMarquardt(model, jacobian="layerwise")
+    r, J = opt.linearize(residual)
+    r2 = stack_residuals([b / math.sqrt(40) for b in residual()])
+    assert rel(J, autograd_jacobian(r2, opt.params)) < TOL
+    model.shift.requires_grad_(False).zero_()  # kappa is identifiable only without the shift
+    opt = fl.LevenbergMarquardt(model, jacobian="layerwise")
+    for _ in range(40):
+        opt.step(residual)
     assert abs(model.kappa.item() - kappa) < 1e-3
+
+
+def test_many_parameters_outside_linear_layers_use_the_fallback():
+    class Free(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net, self.offsets = fl.mlp([1, 4, 1]), nn.Parameter(torch.zeros(100))
+
+    model, x = Free(), torch.rand(100, 1)
+    opt = fl.LevenbergMarquardt(model)
+    with pytest.warns(UserWarning, match="outside nn.Linear"):
+        assert opt.step(lambda: model.net(x) + model.offsets[:, None] - x).accepted
+
+
+@pytest.mark.parametrize("derivatives", [True, False])
+def test_layers_shared_between_particles(derivatives, device):
+    from test_laplacian import PairNetwork
+
+    net, x = PairNetwork(4).to(device), torch.randn(11, 12, device=device)
+
+    def residual():
+        if not derivatives:
+            return net(x)
+        f, g, lap = fl.forward_laplacian(net, x)
+        return lap + (g**2).sum(-1) + f
+
+    opt = fl.LevenbergMarquardt(net, jacobian="layerwise")
+    _, J = opt.linearize(residual)
+    assert rel(J, autograd_jacobian((residual() / math.sqrt(11)).reshape(-1), opt.params)) < TOL
 
 
 def test_state_dict_resumes_identically():
@@ -527,3 +591,19 @@ def test_sequential_windows_warm_start():
         assert (model(t) - torch.exp(-t)).abs().max() < 1e-5
         assert not any(p.requires_grad for p in model.parameters())
         assert history
+
+
+def test_fast_jacobian_of_a_sum_over_pairs():
+    phi = fl.mlp([2, 8, 1], "sin")
+    x = torch.randn(7, 5, dtype=torch.float64)
+    pairs = torch.stack([x, x.roll(-1, 1)], -1)
+
+    def residual():
+        _, g, lap = fl.forward_laplacian(phi, pairs)
+        g = g[:, :, 0, 0] + g[:, :, 0, 1].roll(1, 1)
+        return lap.sum(1) + g.square().sum(1, keepdim=True)
+
+    fast = fl.LevenbergMarquardt(phi, jacobian="layerwise").linearize(residual)
+    slow = fl.LevenbergMarquardt(phi, jacobian="autograd").linearize(residual)
+    for a, b in zip(fast, slow, strict=True):
+        torch.testing.assert_close(a, b)

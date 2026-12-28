@@ -75,7 +75,7 @@ residual = 1j * dpsi[..., 2] + 0.5 * lap - V * psi
 
 `value` and `lap` have shape `(N, m)` and `grad` has shape `(N, m, d)`.
 
-Supported: `nn.Linear`, `tanh`, `silu`, `gelu` (both forms), `sin`, `cos`, `exp`, `sigmoid`, `square`, `reciprocal`, scalar powers, `+ - * /`, `torch.cat`, feature slicing and feature sums. Skip connections and products of networks therefore work. Anything else raises `NotImplementedError`; add your own function with `jet.apply(f, df, d2f)`.
+Supported: `nn.Linear`, `tanh`, `silu`, `gelu` (both forms), `sin`, `cos`, `exp`, `sigmoid`, `softplus`, `log`, `sqrt`, `square`, `reciprocal`, scalar powers, `+ - * /`, `torch.cat`, `torch.stack`, feature slicing, feature sums and `reshape(-1, ...)` of the feature axes. Skip connections, products of networks and networks shared between particles therefore work. Anything else raises `NotImplementedError`; add your own function with `jet.apply(f, df, d2f)`.
 
 Helper modules: `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatures`, `BoundaryLayerFeatures` (exponential profiles at the walls) and `BoxEnvelope` (exact zero Dirichlet values).
 
@@ -89,10 +89,35 @@ Helper modules: `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatu
 
 whichever system is smaller (`solver="auto"`).
 
-- The Jacobian takes one backward pass per residual component, not per point. This requires that residual row `n` depends only on point `n` and that all parameters belong to `nn.Linear` layers. The first step checks it against autograd; if it fails, a slower general Jacobian is used and a warning is issued.
+- The Jacobian takes one backward pass per residual component, not per point. This requires that residual row `n` depends only on point `n` and that the parameters belong to `nn.Linear` layers, which may be applied to several particles or pairs per point. Up to 64 other parameters, such as unknown PDE coefficients, are handled with two extra backward passes each. The first step checks it against autograd; if it fails, a slower general Jacobian is used and a warning is issued.
 - The closure is re-evaluated at trial parameters. Resample points between steps, not inside the closure.
 - Monotone decrease holds on the current points. It is not a guarantee about generalisation error.
 - On CUDA, large `float64` systems are factorised in `float32` and solved to `float64` accuracy by preconditioned conjugate gradients. If that does not converge, the step falls back to a `float64` factorisation. `mixed_precision=False` turns this off.
+
+### Choosing points and precision
+
+- Use at least as many residuals as parameters, and draw new points often. With fewer points a step can fit all of them exactly and still be wrong in between; in high dimension this ruins the solution.
+- When the points change, exact linear solves are wasted. `LevenbergMarquardt(net, tolerance=1e-2)` with a `float32` network takes roughly twice as many steps per second on a GPU. Use `float64` and the default `tolerance=0` when the relative error has to go below about `1e-5`.
+
+```python
+opt = fl.LevenbergMarquardt(net.float(), tolerance=1e-2)
+for k in range(steps):
+    if k % 5 == 0:
+        x = sample(4 * opt.num_params)
+    opt.step(lambda: residual(net, x))
+```
+
+### Many particles: use the structure
+
+A plain network on all coordinates needs more points than you can afford in high dimension. If the unknown is a sum over particles or pairs, share one small network between them. Pass points of shape `(N, pairs, d)`: each pair is differentiated in its own `d` coordinates only, and the fast Jacobian still applies.
+
+```python
+phi = fl.mlp([2, 16, 16, 1])  # u(x) = sum_i phi(x_i, x_{i+1})
+pairs = torch.stack([x, x.roll(-1, 1)], dim=-1)  # (N, D, 2)
+_, g, lap = fl.forward_laplacian(phi, pairs)
+grad_u = g[:, :, 0, 0] + g[:, :, 0, 1].roll(1, 1)  # (N, D)
+lap_u = lap.sum(1)  # (N, 1)
+```
 
 ### Many collocation points
 
@@ -192,7 +217,7 @@ The jumps in the Schrödinger curves mark the start of a new time window. Adam i
 
 - `step()` stores `J` densely, so its memory grows as `N * P`; `step_chunked()` needs `P²` instead. The optimiser is meant for networks with up to roughly `10^4` parameters.
 - `step_chunked()` cannot refine its solution against `J`. In the worst case its relative error grows like `ε ||J||² / λ`.
-- Parameters outside `nn.Linear`, such as a learnable PDE coefficient, use the slower general Jacobian.
+- More than 64 parameters outside `nn.Linear` layers require the slower general Jacobian.
 - `torch.func.jvp` and `jacfwd` cannot differentiate through the elementwise rules; reverse mode can, to any order.
 
 ## Development

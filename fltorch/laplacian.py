@@ -57,7 +57,9 @@ class _Metric:
         self.matrix = matrix  # (k, k) or (N, k, k)
 
     def _select(self, t: Tensor) -> Tensor:
-        return t if self.index is None else t[self.index]
+        if self.index is None or isinstance(self.index, slice):
+            return t if self.index is None else t[self.index]
+        return t.index_select(0, _long(self.index, t))
 
     def _apply(self, t: Tensor) -> Tensor:
         """``1/2 A grad f`` for selected tangents ``t``."""
@@ -89,7 +91,7 @@ class _Metric:
         elif isinstance(self.index, slice):
             out[self.index].addcmul_(at, c)
         else:
-            out.index_add_(0, torch.tensor(self.index, device=out.device), at * c)
+            out.index_add_(0, _long(self.index, out), at * c)
 
     @property
     def learnable(self) -> bool:
@@ -286,8 +288,19 @@ class Jet:
         return self._new(self.data[..., key[1]])
 
     def sum(self, dim: int = -1, keepdim: bool = False) -> Jet:
-        self._last_axis(dim)
-        return self._new(self.data.sum(-1, keepdim=keepdim))
+        """Sum over one feature axis; the first axis, over points, cannot be reduced."""
+        dim = dim - self.ndim if dim is not None and dim >= 0 else dim
+        if dim is None or not -self.ndim < dim < 0:
+            raise NotImplementedError("Jet.sum acts on one feature axis, not on the points")
+        return self._new(self.data.sum(dim, keepdim=keepdim))
+
+    def reshape(self, *shape) -> Jet:
+        """Reshape the feature axes, e.g. ``x.reshape(-1, particles, 3)``."""
+        shape = tuple(shape[0]) if len(shape) == 1 and not isinstance(shape[0], int) else shape
+        n = self.shape[0]
+        if len(shape) < 2 or shape[0] not in (-1, n):
+            raise NotImplementedError("Jet.reshape must keep the first axis, over points")
+        return self._new(self.data.reshape(self.data.shape[0], n, *shape[1:]))
 
     def _last_axis(self, dim: int) -> None:
         if self.ndim < 2 or dim not in (-1, self.ndim - 1):
@@ -373,6 +386,23 @@ def _reciprocal(x, third=False):
     return (*out, -6 * r**4) if third else out
 
 
+def _log(x, third=False):
+    r = 1 / x
+    out = torch.log(x), r, -r * r
+    return (*out, 2 * r**3) if third else out
+
+
+def _sqrt(x, third=False):
+    s = torch.sqrt(x)
+    d = 0.5 / s
+    out = s, d, -0.5 * d / x
+    return (*out, 0.75 * d / (x * x)) if third else out
+
+
+def _softplus(x, third=False):
+    return (torch.nn.functional.softplus(x), *_sigmoid(x, third)[: 3 if third else 2])
+
+
 def _elementwise(fn: Callable) -> Callable:
     def rule(jet: Jet, inplace: bool = False) -> Jet:
         metric = jet.metric
@@ -392,6 +422,20 @@ def _cat(jets: Sequence[Jet], dim: int = 0) -> Jet:
         raise NotImplementedError("torch.cat cannot mix jets and plain tensors")
     jets[0]._last_axis(dim)
     return jets[0]._new(torch.cat([j.data for j in jets], dim=-1))
+
+
+def _stack(jets: Sequence[Jet], dim: int = 0) -> Jet:
+    if not all(isinstance(j, Jet) for j in jets):
+        raise NotImplementedError("torch.stack cannot mix jets and plain tensors")
+    if dim not in (-1, jets[0].ndim):
+        raise NotImplementedError("torch.stack puts jets along a new last axis, dim=-1")
+    return jets[0]._new(torch.stack([j.data for j in jets], dim=-1))
+
+
+def _softplus_rule(jet: Jet, beta: float = 1, threshold: float = 20) -> Jet:
+    if beta != 1:
+        return _elementwise(_softplus)(jet * beta) * (1 / beta)
+    return _elementwise(_softplus)(jet)
 
 
 def _linear(jet, weight, bias=None):
@@ -421,6 +465,8 @@ _RULES: dict[Callable, Callable] = {
     F.linear: _linear,
     torch.cat: _cat,
     torch.concat: _cat,
+    torch.stack: _stack,
+    torch.reshape: lambda j, shape: j.reshape(shape),
     torch.sum: lambda j, dim=None, keepdim=False: j.sum(dim, keepdim),
     torch.view_as_complex: lambda j: j._new(torch.view_as_complex(j.data)),
     torch.neg: lambda j: -j,
@@ -436,6 +482,9 @@ _RULES: dict[Callable, Callable] = {
     torch.sin: _elementwise(_sin),
     torch.cos: _elementwise(_cos),
     torch.exp: _elementwise(_exp),
+    torch.log: _elementwise(_log),
+    torch.sqrt: _elementwise(_sqrt),
+    F.softplus: _softplus_rule,
 }
 for _names, _rule in (
     (("mul", "__mul__", "__rmul__", "multiply"), _mul),
@@ -477,16 +526,21 @@ def forward_laplacian(
 
     Args:
         model: any callable built from supported operations, usually an ``nn.Module``.
-        x: points of shape ``(N, d)``.
+        x: points of shape ``(N, d)``. With extra axes, ``(N, ..., d)``, each entry along them
+            is differentiated in its own ``d`` coordinates only and the results have shape
+            ``(N, ..., m)`` and ``(N, ..., m, d)``. For a sum over particles or pairs that
+            share a network this costs ``d`` directions instead of one per coordinate of the
+            whole system.
         dims: coordinates that enter the Laplacian; default all. Leave time out here
             and read :math:`\partial_t f` from ``grad``.
         grad: return the gradient in all ``d`` coordinates. With ``grad=False`` only
             the directions needed for the Laplacian are propagated.
         complex_output: read output channel pairs as ``u + i v``.
     """
-    _check_points(x)
-    index = _normalize_dims(dims, x.shape[1])
-    keep = range(x.shape[1]) if grad else index
+    if x.ndim < 2 or not x.is_floating_point():
+        raise ValueError(f"x must be a real tensor of shape (N, ..., d), got {tuple(x.shape)} {x.dtype}")
+    index = _normalize_dims(dims, x.shape[-1])
+    keep = range(x.shape[-1]) if grad else index
     active = None if len(keep) == len(index) else _as_index(index)
     return _propagate(model, x, _basis(x, keep), None, _Metric(active), grad, complex_output)
 
@@ -572,9 +626,11 @@ def _check_points(x: Tensor) -> None:
 
 
 def _basis(x: Tensor, keep) -> Tensor:
-    n, d = x.shape
+    d = x.shape[-1]
     eye = torch.eye(d, dtype=x.dtype, device=x.device)
-    return eye[list(keep)].unsqueeze(1).expand(-1, n, d)
+    if list(keep) != list(range(d)):
+        eye = eye.index_select(0, _long(list(keep), x))
+    return eye.reshape(-1, *(1,) * (x.ndim - 1), d).expand(-1, *x.shape)
 
 
 def _normalize_dims(dims, d: int) -> list[int]:
@@ -592,4 +648,7 @@ def _as_index(index: list[int]):
 
 
 def _long(index: list[int], x: Tensor) -> Tensor:
-    return torch.tensor(index, device=x.device)
+    # Built on the device: a copy from the host stalls the GPU and rules out CUDA graphs.
+    if index == list(range(index[0], index[0] + len(index))):
+        return torch.arange(index[0], index[0] + len(index), device=x.device)
+    return torch.cat([torch.arange(i, i + 1, device=x.device) for i in index])

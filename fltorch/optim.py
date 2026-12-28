@@ -98,12 +98,15 @@ class _MixedSolver:
     ``float32`` cannot resolve a damping below ``shift``, about ``1e-7 ||F||^2``. The first
     factor ``W`` is therefore the inverse root of ``F^T F + shift I``, and the second factor
     is that of ``W^T (F^T F + lambda I) W``, which is well conditioned.
+
+    With ``tolerance > 0`` the first factor alone is used, and the iteration stops once the
+    error has been reduced by that factor, or after ``MAX_ITERATIONS``.
     """
 
     MAX_ITERATIONS = 60  # typically 4 to 12 are needed
 
-    def __init__(self, F: Tensor):
-        self.F = F
+    def __init__(self, F: Tensor, tolerance: float = 0.0):
+        self.F, self.tolerance = F, tolerance
         self.scale = (
             torch.stack(torch.aminmax(F)).abs().max().item()
         )  # keeps squares inside the float32 range
@@ -124,8 +127,8 @@ class _MixedSolver:
 
     def _preconditioner(self, damping: float) -> Callable[[Tensor], Tensor] | None:
         damping = damping / self.scale**2
-        if damping > 3 * self.shift:
-            L = _cholesky(self.G, damping)
+        if self.tolerance > 0 or damping > 3 * self.shift:
+            L = _cholesky(self.G, max(damping, self.shift) if self.tolerance > 0 else damping)
             return None if L is None else lambda v: _cholesky_solve(L, v.float()).to(v.dtype)
         if self._outer is None:
             L = _cholesky(self.G, self.shift)
@@ -142,6 +145,9 @@ class _MixedSolver:
         M = self._preconditioner(damping)
         if M is None:
             return None
+        if self.tolerance > 0:
+            z, _ = self._cg(matvec, M, b, damping, self.MAX_ITERATIONS, self.tolerance)
+            return z if _is_finite(z) else None
         z, budget = self._cg(matvec, M, b, damping, self.MAX_ITERATIONS)
         while budget > 0:
             dz, budget = self._cg(matvec, M, b - matvec(z) - damping * z, damping, budget)
@@ -154,12 +160,12 @@ class _MixedSolver:
         return None
 
     @staticmethod
-    def _cg(matvec, M, res: Tensor, damping: float, budget: int) -> tuple[Tensor, int]:
+    def _cg(matvec, M, res: Tensor, damping: float, budget: int, tol: float = 1e-12) -> tuple[Tensor, int]:
         """Preconditioned conjugate gradients from zero; also returns the unused budget."""
         z = torch.zeros_like(res)
         y = M(res)
         p, rho = y, torch.dot(res, y)
-        target = 1e-24 * rho
+        target = tol**2 * rho
         for k in range(1, budget + 1):
             budget -= 1
             q = matvec(p) + damping * p
@@ -188,6 +194,7 @@ class DampedSystem:
         mixed_precision: factorise in ``float32`` and recover ``float64`` accuracy by
             iteration, falling back to a ``float64`` factorisation if that does not
             converge. ``None`` enables it where it pays off: large ``float64`` systems on a GPU.
+        tolerance: relative accuracy of the mixed-precision solution; 0 iterates to rounding.
 
     The Gram matrix is formed once, so a rejected step costs one Cholesky factorisation.
     """
@@ -199,6 +206,7 @@ class DampedSystem:
         scale: Tensor | None = None,
         method: str = "auto",
         mixed_precision: bool | None = None,
+        tolerance: float = 0.0,
     ):
         if method not in ("auto", "exact", "woodbury"):
             raise ValueError(f"unknown method {method!r}")
@@ -216,7 +224,7 @@ class DampedSystem:
             # Below about 1e9 operations the float64 Gram matrix is as fast.
             mixed_precision = J.is_cuda and self.rhs.numel() * J.numel() > 1e9
         if mixed_precision and J.dtype == torch.float64:
-            solver = _MixedSolver(self._factor)
+            solver = _MixedSolver(self._factor, tolerance)
             self._mixed = solver if solver.usable else None
 
     def _gram_lower(self) -> Tensor:
@@ -310,7 +318,7 @@ class LevenbergMarquardt:
             running maximum of ``diag(J^T J)``, which makes steps invariant to parameter scale.
         solver: ``"exact"``, ``"woodbury"`` or ``"auto"``.
         jacobian: ``"layerwise"`` needs residual row ``n`` to depend only on point ``n`` and
-            all parameters to live in ``nn.Linear`` layers. ``"autograd"`` assumes nothing
+            at most 64 parameters outside ``nn.Linear`` layers. ``"autograd"`` assumes nothing
             but runs one backward pass per residual. ``"auto"`` tries the former, checks it
             against autograd on the first step, and falls back with a warning.
         max_trials: damping increases to try before giving up on a step.
@@ -318,6 +326,9 @@ class LevenbergMarquardt:
         solve_dtype: precision of the linear algebra. Forming ``J^T J`` squares the
             condition number, so ``float64`` is the default even for ``float32`` networks.
         mixed_precision: passed to :class:`DampedSystem`; affects speed, not accuracy.
+        tolerance: relative accuracy of the linear solves of :meth:`step` in mixed precision.
+            Exact steps are wasted when the points change from step to step; ``1e-3`` with a
+            ``float32`` network is then two to three times faster on a GPU.
     """
 
     def __init__(
@@ -333,6 +344,7 @@ class LevenbergMarquardt:
         max_damping: float = 1e14,
         solve_dtype: torch.dtype = torch.float64,
         mixed_precision: bool | None = None,
+        tolerance: float = 0.0,
     ):
         if scaling not in ("marquardt", "identity"):
             raise ValueError(f"unknown scaling {scaling!r}")
@@ -340,6 +352,8 @@ class LevenbergMarquardt:
             raise ValueError(f"unknown solver {solver!r}")
         if jacobian not in ("auto", "layerwise", "autograd"):
             raise ValueError(f"unknown jacobian mode {jacobian!r}")
+        if not 0 <= tolerance < 1:
+            raise ValueError("tolerance must lie in [0, 1)")
         if not 0 < min_damping <= damping <= max_damping:
             raise ValueError("need 0 < min_damping <= damping <= max_damping")
         self.model = model
@@ -349,7 +363,7 @@ class LevenbergMarquardt:
         self.num_params = sum(p.numel() for p in self.params)
         self.scaling, self.solver, self.jacobian = scaling, solver, jacobian
         self.max_trials, self.solve_dtype = max_trials, solve_dtype
-        self.mixed_precision = mixed_precision
+        self.mixed_precision, self.tolerance = mixed_precision, tolerance
         self.min_damping, self.max_damping = min_damping, max_damping
         self.damping = damping
         self._growth = 2.0
@@ -501,7 +515,7 @@ class LevenbergMarquardt:
         if not (_is_finite(r) and _is_finite(J)):
             raise FloatingPointError(NOT_FINITE)
         scale = None if self.scaling == "identity" else self._scale(J.square().sum(0))
-        system = DampedSystem(J, r, scale, self.solver, self.mixed_precision)
+        system = DampedSystem(J, r, scale, self.solver, self.mixed_precision, self.tolerance)
         return self._search(system, loss, lambda: self._objective(residuals))
 
     def step_chunked(self, residual_chunks: Callable[[], Iterable[Any]]) -> StepInfo:

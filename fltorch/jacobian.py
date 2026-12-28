@@ -18,6 +18,9 @@ from .laplacian import Jet
 __all__ = ["LinearTape", "StructureError", "autograd_jacobian", "check_jacobian", "stack_residuals"]
 
 
+MAX_EXTRA = 64  # parameters outside linear layers, such as unknown PDE coefficients
+
+
 class StructureError(RuntimeError):
     """The residual does not have the per-point structure the layerwise Jacobian needs."""
 
@@ -61,7 +64,7 @@ class LinearTape:
         covered = {id(p) for m in self.layers for p in m._parameters.values()}
         self.uncovered = [p for p in self.params if id(p) not in covered]
         self._handles: list = []
-        self._records: list[tuple[nn.Linear, Tensor, Tensor]] = []
+        self._records: list[tuple[nn.Linear, Tensor, Tensor, bool]] = []
 
     def __enter__(self) -> LinearTape:
         self._records.clear()
@@ -80,19 +83,22 @@ class LinearTape:
     def _hook(self, module, args, out) -> None:
         x = args[0]
         if isinstance(x, Jet):
-            self._records.append((module, x.data.detach(), out.data))
+            self._records.append((module, x.data.detach(), out.data, True))
         else:
-            self._records.append((module, x.detach(), out))
+            self._records.append((module, x.detach(), out, False))
 
     def jacobian(self, blocks: Sequence[Tensor]) -> Tensor:
         """Jacobian of ``stack_residuals(blocks)``, shape ``(M, P)``."""
-        if self.uncovered:
-            raise StructureError(f"{len(self.uncovered)} parameter(s) do not belong to an nn.Linear layer")
+        extra = sum(p.numel() for p in self.uncovered)
+        if extra > MAX_EXTRA:
+            raise StructureError(
+                f"{extra} parameters outside nn.Linear layers; at most {MAX_EXTRA} are supported"
+            )
         if not self._records:
             raise StructureError("no linear layer was called while the tape was active")
         rows = [_as_rows(r) for r in blocks]
         J = rows[0].new_zeros(sum(r.numel() for r in rows), self.num_params)
-        outputs = [out for _, _, out in self._records]
+        outputs = [out for _, _, out, _ in self._records]
         start = 0
         for r in rows:
             n, k = r.shape
@@ -101,28 +107,52 @@ class LinearTape:
                     continue
                 deltas = torch.autograd.grad(r[:, j].sum(), outputs, retain_graph=True, allow_unused=True)
                 part = J[start + j : start + n * k : k]
-                for (module, x, _), delta in zip(self._records, deltas, strict=True):
+                for (module, x, _, is_jet), delta in zip(self._records, deltas, strict=True):
                     if delta is not None:
+                        if not is_jet:
+                            x, delta = x.unsqueeze(0), delta.unsqueeze(0)
                         self._accumulate(part, module, x, delta)
             start += n * k
+        if extra:
+            self._fill_extra(J, stack_residuals(blocks))
         return J
 
+    def _fill_extra(self, J: Tensor, r: Tensor) -> None:
+        """Columns of the few parameters outside linear layers, two backward passes for each.
+
+        ``g(v) = J^T v`` is linear in ``v``, so the gradient of one of its entries in ``v`` is
+        a column of ``J``. This assumes nothing about how the parameter enters.
+        """
+        if not r.requires_grad:
+            return
+        v = torch.zeros_like(r, requires_grad=True)
+        grads = torch.autograd.grad(r, self.uncovered, v, create_graph=True, allow_unused=True)
+        for p, g in zip(self.uncovered, grads, strict=True):
+            if g is None:
+                continue
+            for i, entry in enumerate(g.reshape(-1)):
+                column = torch.autograd.grad(entry, v, retain_graph=True, allow_unused=True)[0]
+                if column is not None:
+                    J[:, self.offsets[id(p)] + i] = column
+
     def _accumulate(self, part: Tensor, module: nn.Linear, x: Tensor, delta: Tensor) -> None:
-        if x.ndim == 2:
-            x, delta = x.unsqueeze(0), delta.unsqueeze(0)
+        """Add one call of a layer; ``x`` and ``delta`` have shape ``(channels, N, ..., features)``."""
         n = part.shape[0]
-        if x.ndim != 3 or x.shape[1] != n:
+        if x.ndim < 3 or x.shape[1] != n:
             raise StructureError(
                 f"a block of {n} residual rows depends on a layer call with input {tuple(x.shape)}; "
                 "rows must match points one to one"
             )
         at = self.offsets.get(id(module.weight))
         if at is not None:
-            block = torch.bmm(delta.permute(1, 2, 0), x.permute(1, 0, 2))
+            # Axes between points and features, such as particles that share the layer, add up
+            # in the same way as the derivative channels.
+            a, b = (t.transpose(0, 1).reshape(n, -1, t.shape[-1]) for t in (delta, x))
+            block = torch.bmm(a.mT, b)
             part[:, at : at + module.weight.numel()] += block.reshape(n, -1)
         at = None if module.bias is None else self.offsets.get(id(module.bias))
         if at is not None:  # the bias enters the value channel only
-            part[:, at : at + module.bias.numel()] += delta[0]
+            part[:, at : at + module.bias.numel()] += delta[0].reshape(n, -1, delta.shape[-1]).sum(1)
 
 
 def autograd_jacobian(r: Tensor, params: Sequence[nn.Parameter], chunk: int = 256) -> Tensor:

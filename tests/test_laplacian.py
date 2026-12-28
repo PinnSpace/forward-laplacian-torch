@@ -212,6 +212,25 @@ def test_box_envelope_vanishes_on_faces_and_differentiates():
     assert net(x).abs().max() == 0
 
 
+def test_feature_constants_survive_a_change_of_precision():
+    wall = 3.141592653589793
+    torch.set_default_dtype(torch.float32)
+    emb = fl.FourierTimeEmbedding(1, period=0.7, harmonics=3).double()
+    box = fl.BoxEnvelope(torch.nn.Identity(), [0.1], [wall]).double()
+    layer = fl.BoundaryLayerFeatures([0.1], [wall], eps=1e-3).half().double()
+    t = torch.rand(20, 1, dtype=torch.float64)
+    x = torch.tensor([[0.1], [wall]], dtype=torch.float64)
+    torch.testing.assert_close(emb(t), emb(t + 0.7), atol=1e-13, rtol=0)
+    assert box(x).abs().max() == 0
+    assert layer(x)[0, 1] == layer(x)[1, 2] == 1
+
+
+def test_loaded_feature_constants_are_kept():
+    box = fl.BoxEnvelope(torch.nn.Identity(), [0.0], [1.0])
+    box.load_state_dict({"lower": torch.tensor([0.5]), "upper": torch.tensor([2.0])})
+    assert box.float().double().lower.item() == 0.5
+
+
 def test_parameter_gradients_flow_through():
     net, x = fl.mlp([3, 16, 16, 1]), torch.randn(9, 3)
     out = fl.forward_laplacian(net, x)
@@ -331,3 +350,83 @@ def test_bad_arguments_raise():
         fl.forward_laplacian(net, x[0])
     with pytest.raises(ValueError):
         fl.forward_laplacian(net, x, complex_output=True)
+
+
+class PairNetwork(torch.nn.Module):
+    """A network shared by all particles, with reshaping, stacking, distances and logarithms."""
+
+    def __init__(self, particles):
+        super().__init__()
+        self.particles, self.net = particles, fl.mlp([3, 7, 1], "silu")
+
+    def forward(self, x):
+        r = torch.sqrt(torch.square(x.reshape(-1, self.particles, 3)).sum(-1) + 0.1)
+        out = self.net(torch.stack([r, torch.log(r), torch.nn.functional.softplus(r)], -1))
+        return out.sum(1) + out.reshape(-1, self.particles).sum(-1, keepdim=True) ** 2
+
+
+def test_features_shared_between_particles(device):
+    net, x = PairNetwork(4).to(device), torch.randn(9, 12, device=device)
+    f, g, h = func_derivatives(net, x)
+    out = fl.forward_laplacian(net, x)
+    assert rel(out.value, f) < TOL
+    assert rel(out.grad, g) < TOL
+    assert rel(out.lap, h.diagonal(dim1=-2, dim2=-1).sum(-1)) < TOL
+
+
+@pytest.mark.parametrize("dims", [None, [1]])
+def test_local_derivatives_match_the_whole_system(dims, device):
+    """``u(x) = sum_i phi(x_i, x_{i+1})`` from two directions per pair instead of six."""
+    phi = fl.mlp([2, 8, 1], "sin").to(device)
+    x = torch.randn(5, 6, dtype=torch.float64, device=device)
+    pairs = torch.stack([x, x.roll(-1, 1)], -1)
+    local = fl.forward_laplacian(phi, pairs, dims=dims)
+    flat = fl.forward_laplacian(phi, pairs.reshape(-1, 2), dims=dims)
+    assert local.grad.shape == (5, 6, 1, 2)
+    for a, b in zip(local, flat, strict=True):
+        torch.testing.assert_close(a.reshape(b.shape), b)
+    if dims is None:
+        full = torch.func.vmap(torch.func.hessian(lambda y: phi(torch.stack([y, y.roll(-1)], -1)).sum()))(x)
+        torch.testing.assert_close(local.lap.sum((1, 2)), full.diagonal(dim1=1, dim2=2).sum(1))
+
+
+def test_softplus_beta():
+    def f(x):
+        return torch.nn.functional.softplus(x, beta=3.0)
+
+    x = torch.randn(9, 1)
+    assert rel(fl.forward_laplacian(f, x).lap, func_derivatives(f, x)[2].reshape(9, 1)) < TOL
+
+
+def test_noncontiguous_dims(device):
+    net, x = fl.mlp([5, 8, 2]).to(device), torch.randn(6, 5, device=device)
+    h = func_derivatives(net, x)[2].diagonal(dim1=-2, dim2=-1)
+    for grad in (True, False):
+        assert (
+            rel(fl.forward_laplacian(net, x, dims=[4, 0, 2], grad=grad).lap, h[..., [0, 2, 4]].sum(-1)) < TOL
+        )
+
+
+def test_points_axis_is_protected():
+    x = torch.randn(4, 6)
+    for f in (lambda x: x.sum(0), lambda x: x.reshape(2, 12), lambda x: torch.stack([x, x], 0)):
+        with pytest.raises(NotImplementedError):
+            fl.forward_laplacian(f, x)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
+def test_runs_inside_a_cuda_graph():
+    net, x = fl.mlp([5, 16, 1]).cuda(), torch.randn(50, 5, device="cuda")
+    A, b = torch.rand(3, 3, device="cuda"), torch.rand(3, device="cuda")
+
+    def f():
+        lap = fl.forward_laplacian(net, x, dims=[0, 3]).lap
+        op = fl.forward_operator(net, x, A=A, drift=b, dims=[0, 2, 4]).lap
+        return torch.autograd.grad((lap + op).square().sum(), net[0].weight)[0]
+
+    expected = f()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = f()
+    graph.replay()
+    assert rel(out, expected) < TOL
