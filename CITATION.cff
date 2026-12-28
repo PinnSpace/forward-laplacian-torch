@@ -3,7 +3,7 @@ message: "If you use this software in your research, please cite it as below."
 type: software
 title: "forward-laplacian-torch"
 abstract: "Forward-mode Laplacians and adaptively damped Gauss-Newton / Levenberg-Marquardt optimisation for second-order PDEs and PINNs in PyTorch."
-version: "0.3.0"
+version: "0.4.0"
 date-released: "2026-12-28"
 license: MIT
 repository-code: "https://github.com/PinnSpace/forward-laplacian-torch"
