@@ -717,7 +717,8 @@ class DampedSystem:
         if z is None:
             return None
         y = z if self.method == "exact" else self.J.mT @ z
-        predicted = torch.dot(self.r, self.r) - (self.r + self.J @ y).square().sum()
+        u = self.J @ y
+        predicted = -torch.dot(2 * self.r + u, u)
         step = y if self.inv_sqrt is None else y * self.inv_sqrt
         predicted, total = _to_host(predicted, step.sum())
         return (step, predicted) if _is_finite(step, total) else None
@@ -1006,14 +1007,22 @@ class _KroneckerFactors:
                 nth = seen[call.weight, name] = seen.get((call.weight, name), 0) + 1
                 x, ones = call.x.view(-1, width), 0 if call.bias is None else call.values
                 G = call.x.new_zeros(width + 1, width + 1, dtype=torch.float64)
-                G[:-1, :-1] = x.mT @ x
+                G_xx = x.mT @ x
+                if x.dtype != torch.float64 and not _is_finite(G_xx):
+                    xd = x.to(torch.float64)
+                    G_xx = xd.mT @ xd
+                G[:-1, :-1] = G_xx
                 G[-1, :-1] = G[:-1, -1] = call.x[:, :ones].sum((0, 1))
                 G[-1, -1] = n * ones
                 total = inputs.setdefault(call.weight, {}).setdefault((name, nth), [0, 0])
                 total[0], total[1] = total[0] + G, total[1] + n * q
                 for _, delta in call.parts:
                     y = delta.reshape(-1, delta.shape[3])
-                    outputs[call.weight] = outputs.get(call.weight, 0) + (y.mT @ y).to(torch.float64)
+                    B_yy = y.mT @ y
+                    if y.dtype != torch.float64 and not _is_finite(B_yy):
+                        yd = y.to(torch.float64)
+                        B_yy = yd.mT @ yd
+                    outputs[call.weight] = outputs.get(call.weight, 0) + B_yy.to(torch.float64)
 
         J.each(visit)
         self.layers = []
@@ -1028,6 +1037,8 @@ class _KroneckerFactors:
         self.layout = self.layout_of(J)
         rest = [key for key in offsets if key not in self.covered]
         self.diag = J.column_squares(self.covered).to(torch.float64) if rest else None
+        if self.diag is not None and not _is_finite(self.diag):
+            raise FloatingPointError(NOT_FINITE)
 
     @staticmethod
     def layout_of(J: TapeOperator) -> set | None:
@@ -1038,9 +1049,16 @@ class _KroneckerFactors:
 
     @staticmethod
     def _eigh(A: Tensor) -> tuple[Tensor, Tensor]:
+        if not _is_finite(A):
+            raise FloatingPointError(NOT_FINITE)
         # LAPACK is faster than the GPU for matrices of this size.
         small = A.shape[0] <= 512
-        values, vectors = torch.linalg.eigh(A.cpu() if small else A)
+        try:
+            values, vectors = torch.linalg.eigh(A.cpu() if small else A)
+        except torch.linalg.LinAlgError as err:
+            raise FloatingPointError(NOT_FINITE) from err
+        if not (_is_finite(values) and _is_finite(vectors)):
+            raise FloatingPointError(NOT_FINITE)
         return values.clamp_min(0).to(A.device), vectors.to(A.device)
 
     def fits(self, J: TapeOperator) -> bool:
@@ -1073,7 +1091,7 @@ class _KroneckerFactors:
                 out[i : i + outputs * width] = Z[:, :width].reshape(-1)
                 if j is not None:
                     out[j : j + outputs] = Z[:, -1]
-            return out
+            return out.to(v.dtype)
 
         return apply
 
@@ -1117,6 +1135,8 @@ class _NystromFactors:
             Y *= weights
         self.U = self.values = None
         size = torch.linalg.matrix_norm(Y).item()
+        if not math.isfinite(size):
+            raise FloatingPointError(NOT_FINITE)
         for factor in self.SHIFTS if 0 < size < math.inf else ():
             shift = factor * eps[0] * size
             shifted = Y + shift * omega
@@ -1267,12 +1287,18 @@ class StepInfo(NamedTuple):
 class _NormalSums:
     """``J^T J``, ``J^T r`` and the objective, added up over chunks."""
 
-    def __init__(self, P: int, dtype: torch.dtype, device: torch.device):
-        self.G = _GramSum(P, dtype, device)
-        self.g = torch.zeros(P, dtype=dtype, device=device)
-        self.loss = self.g.new_zeros(())
+    def __init__(self, P: int, dtype: torch.dtype, device: torch.device | None):
+        self.P, self.dtype, self.device = P, dtype, device
+        self.G: _GramSum | None = None if device is None else _GramSum(P, dtype, device)
+        self.g: Tensor | None = None if device is None else torch.zeros(P, dtype=dtype, device=device)
+        self.loss: Tensor | None = None if self.g is None else self.g.new_zeros(())
 
     def add(self, r: Tensor, J: Tensor, loss: Tensor | None) -> None:
+        if self.G is None:
+            self.device = r.device
+            self.G = _GramSum(self.P, self.dtype, r.device)
+            self.g = torch.zeros(self.P, dtype=self.dtype, device=r.device)
+            self.loss = self.g.new_zeros(())
         self.G.add(J)
         self.g += J.mT @ r
         self.loss += torch.dot(r, r) if loss is None else loss
@@ -1281,14 +1307,21 @@ class _NormalSums:
 class _KeptChunks:
     """Residuals of all chunks, and the factors of their Jacobian if these are small enough."""
 
-    def __init__(self, dtype: torch.dtype, device: torch.device):
-        self.dtype, self.r, self.loss = dtype, [], torch.zeros((), dtype=dtype, device=device)
+    def __init__(self, dtype: torch.dtype, device: torch.device | None):
+        self.dtype, self.device, self.r = dtype, device, []
+        self.loss: Tensor | None = None
         self.parts: list | None = []
         self.num_bytes, self.limit = 0, CHUNK_BYTES
-        if device.type == "cuda":
+        if device is not None and device.type == "cuda":
             self.limit = min(CHUNK_BYTES, torch.cuda.get_device_properties(device).total_memory // 4)
 
     def add(self, r: Tensor, J: Tensor | CotangentCache, loss: Tensor | None) -> None:
+        if self.loss is None:
+            self.device = r.device
+            self.loss = torch.zeros((), dtype=self.dtype, device=r.device)
+            self.limit = CHUNK_BYTES
+            if r.device.type == "cuda":
+                self.limit = min(CHUNK_BYTES, torch.cuda.get_device_properties(r.device).total_memory // 4)
         r = r.to(self.dtype)
         self.r.append(r)
         self.loss += torch.dot(r, r) if loss is None else loss
@@ -1435,6 +1468,10 @@ class LevenbergMarquardt:
         self.params = [p for p in model.parameters() if p.requires_grad]
         if not self.params:
             raise ValueError("model has no trainable parameters")
+        if any(p.is_complex() for p in self.params):
+            raise ValueError(
+                "parameters must be real; represent complex fields with real channels and complex_output=True"
+            )
         self._sizes = [p.numel() for p in self.params]
         self.num_params = sum(self._sizes)
         self.scaling, self.solver, self.jacobian = scaling, solver, jacobian
@@ -1542,7 +1579,11 @@ class LevenbergMarquardt:
             return None
 
     def _verify(self, J: Tensor | CotangentCache, r: Tensor) -> None:
+        if not _is_finite(r) or (isinstance(J, Tensor) and not _is_finite(J)):
+            raise FloatingPointError(NOT_FINITE)
         error = check_jacobian(J, r, self.params)
+        if not math.isfinite(error):
+            raise FloatingPointError(NOT_FINITE)
         if not error < torch.finfo(r.dtype).eps ** 0.5:
             raise StructureError(
                 f"layerwise Jacobian disagrees with autograd (relative error {error:.1e}); "
@@ -1624,7 +1665,8 @@ class LevenbergMarquardt:
                     tape.clear()
                     if not factors:
                         r, J = r.to(self.solve_dtype), J.to(self.solve_dtype)
-                    visit(r, J, loss)
+                    with torch.no_grad():
+                        visit(r, J, loss)
                     del r, J  # free this chunk before the next one is evaluated
         self._verified = True  # every chunk was checked
         return not any(left.values())
@@ -1687,11 +1729,53 @@ class LevenbergMarquardt:
         if self.scaling == "identity" and self.damping != "auto":
             return None
         diag = squares()
+        if not _is_finite(diag):
+            raise FloatingPointError(NOT_FINITE)
         scale = None if self.scaling == "identity" else self._scale(diag)
         if self.damping == "auto":
             top = (diag if scale is None else diag / scale).max().item()
+            if not math.isfinite(top):
+                raise FloatingPointError(NOT_FINITE)
             self.damping = min(max(1e-2 * top, self.min_damping), self.max_damping)
         return scale
+
+    def _snapshot(self) -> tuple:
+        return (
+            self.damping,
+            self._growth,
+            self._diag,
+            self._kfac,
+            None if self._kfac is None else self._kfac.age,
+            self._nystrom,
+            None if self._nystrom is None else self._nystrom.age,
+            self._gradient_norm,
+            self._verified,
+            self.jacobian,
+            dict(self._counts),
+        )
+
+    def _restore(self, snap: tuple, *, full: bool) -> None:
+        (
+            damping,
+            growth,
+            diag,
+            kfac,
+            kfac_age,
+            nystrom,
+            nystrom_age,
+            grad_norm,
+            verified,
+            jacobian,
+            counts,
+        ) = snap
+        self._diag, self._kfac, self._nystrom, self._gradient_norm = diag, kfac, nystrom, grad_norm
+        if kfac is not None and kfac_age is not None:
+            kfac.age = kfac_age
+        if nystrom is not None and nystrom_age is not None:
+            nystrom.age = nystrom_age
+        if full:
+            self.damping, self._growth = damping, growth
+            self._verified, self.jacobian, self._counts = verified, jacobian, counts
 
     def step(self, residuals: Callable[[], Any]) -> StepInfo:
         """Try steps with increasing damping until one lowers the objective.
@@ -1699,34 +1783,48 @@ class LevenbergMarquardt:
         With fewer residuals than parameters, a layerwise Jacobian of more than 64 MiB is not
         stored: ``J D^-1 J^T`` is summed over the parameters, which gives the same step.
         """
-        cg = self.solver == "cg"
-        with torch.enable_grad(), LinearTape(self.model, self.params) as tape:
-            blocks = self._blocks(residuals())
-            roots = self._weigh(blocks)
-            objective = self._robust(blocks, [max(b.shape[:1].numel(), 1) for b in blocks])
-            blocks = self._normalize(blocks, roots)
-            J = None if cg else self._factorize(tape, blocks)
-            if J is None:
-                r, J = self._differentiate(tape, blocks, stacklevel=3, factors=cg)
+        snap = self._snapshot()
+        try:
+            cg = self.solver == "cg"
+            with torch.enable_grad(), LinearTape(self.model, self.params) as tape:
+                blocks = self._blocks(residuals())
+                roots = self._weigh(blocks)
+                objective = self._robust(blocks, [max(b.shape[:1].numel(), 1) for b in blocks])
+                blocks = self._normalize(blocks, roots)
+                J = None if cg else self._factorize(tape, blocks)
+                if J is None:
+                    r, J = self._differentiate(tape, blocks, stacklevel=3, factors=cg)
+                else:
+                    r = stack_residuals(blocks).detach()
+                tape.clear()  # and with it the graph, whose memory the solver can use
+                del blocks
+            self._verified = True
+            r = r.to(self.solve_dtype)
+            loss = torch.dot(r, r) if objective is None else objective
+            if cg:
+                system, loss = self._krylov(TapeOperator([J], self.solve_dtype), r, loss, self._stored)
+                info = self._finish(system, loss, residuals, r, roots)
+            elif isinstance(J, CotangentCache):
+                info = self._step_streamed(residuals, r, J, loss, roots)
             else:
-                r = stack_residuals(blocks).detach()
-            tape.clear()  # and with it the graph, whose memory the solver can use
-            del blocks
-        self._verified = True
-        r = r.to(self.solve_dtype)
-        loss = torch.dot(r, r) if objective is None else objective
-        if cg:
-            system, loss = self._krylov(TapeOperator([J], self.solve_dtype), r, loss, self._stored)
-        elif isinstance(J, CotangentCache):
-            return self._step_streamed(residuals, r, J, loss, roots)
-        else:
-            J = J.to(self.solve_dtype)
-            loss, r_total, J_total = _to_host(loss, r.sum(), J.sum())
-            if not (_is_finite(r, r_total) and _is_finite(J, J_total)):
-                raise FloatingPointError(NOT_FINITE)
-            scale = self._metric(lambda: J.square().sum(0))
-            system = DampedSystem(J, r, scale, self.solver, self.mixed_precision, self.tolerance)
-        return self._finish(system, loss, residuals, r, roots)
+                J = J.to(self.solve_dtype)
+                scale = self._metric(lambda: J.square().sum(0))
+                system = DampedSystem(J, r, scale, self.solver, self.mixed_precision, self.tolerance)
+                loss, r_total, J_total, rhs_total = _to_host(loss, r.sum(), J.sum(), system.rhs.sum())
+                if not (
+                    math.isfinite(loss)
+                    and _is_finite(r, r_total)
+                    and _is_finite(J, J_total)
+                    and _is_finite(system.rhs, rhs_total)
+                ):
+                    raise FloatingPointError(NOT_FINITE)
+                info = self._finish(system, loss, residuals, r, roots)
+            if not info.accepted:
+                self._restore(snap, full=False)
+            return info
+        except BaseException:
+            self._restore(snap, full=True)
+            raise
 
     def _finish(self, system, loss: float, residuals: Callable, r: Tensor, roots) -> StepInfo:
         correct = None
@@ -1742,8 +1840,10 @@ class LevenbergMarquardt:
         # Any entry of J that is not finite shows in the sums of squares.
         squares = J.row_squares() if self.scaling == "identity" else J.column_squares()
         loss, r_total, J_total = _to_host(loss, r.sum(), squares.sum())
-        finite = _is_finite(r, r_total)
-        if finite and not math.isfinite(J_total):  # the squares of large entries overflow
+        finite = math.isfinite(loss) and _is_finite(r, r_total)
+        if finite and self.scaling != "identity":
+            finite = math.isfinite(J_total) or _is_finite(squares)
+        elif finite and not math.isfinite(J_total):  # the squares of large entries overflow
             finite = all(_is_finite(columns) for _, columns in J.tiles())
         if not finite:
             raise FloatingPointError(NOT_FINITE)
@@ -1786,7 +1886,12 @@ class LevenbergMarquardt:
         gradient = J.vjp(r)
         loss, r_total, g_total, norm = _to_host(loss, r.sum(), gradient.sum(), gradient.norm())
         # Entries of J that are not finite show in the gradient.
-        if not (_is_finite(r, r_total) and _is_finite(gradient, g_total)):
+        if not (
+            math.isfinite(loss)
+            and math.isfinite(norm)
+            and _is_finite(r, r_total)
+            and _is_finite(gradient, g_total)
+        ):
             raise FloatingPointError(NOT_FINITE)
         scale = self._metric(J.column_squares)
         tolerance, before = self.tolerance, self._gradient_norm
@@ -1883,20 +1988,28 @@ class LevenbergMarquardt:
             raise ValueError("step_chunked solves the P x P system; use solver='auto', 'exact' or 'cg'")
         if self.geodesic:
             raise ValueError("geodesic acceleration needs step(); step_chunked keeps no Jacobian")
-        P, dtype, device = self.num_params, self.solve_dtype, self.params[0].device
-        if self.solver == "cg":
-            kept = self._accumulate(residual_chunks, lambda: _KeptChunks(dtype, device), factors=True)
-            J = self._chunked_operator(kept, residual_chunks)
-            system, loss = self._krylov(J, torch.cat(kept.r), kept.loss)
-        else:
-            sums = self._accumulate(residual_chunks, lambda: _NormalSums(P, dtype, device))
-            G, g, loss = sums.G.lower(), sums.g, sums.loss
-            del sums
-            diag = G.diagonal().clone()
-            if not (_is_finite(loss) and _is_finite(g) and _is_finite(diag)):
-                raise FloatingPointError(NOT_FINITE)
-            system, loss = _NormalEquations(G, g, self._metric(lambda: diag)), loss.item()
-        return self._search(system, loss, lambda: self._objective_chunked(residual_chunks))
+        snap = self._snapshot()
+        try:
+            P, dtype = self.num_params, self.solve_dtype
+            if self.solver == "cg":
+                kept = self._accumulate(residual_chunks, lambda: _KeptChunks(dtype, None), factors=True)
+                J = self._chunked_operator(kept, residual_chunks)
+                system, loss = self._krylov(J, torch.cat(kept.r), kept.loss)
+            else:
+                sums = self._accumulate(residual_chunks, lambda: _NormalSums(P, dtype, None))
+                G, g, loss = sums.G.lower(), sums.g, sums.loss
+                del sums
+                diag = G.diagonal().clone()
+                if not (_is_finite(loss) and _is_finite(g) and _is_finite(diag)):
+                    raise FloatingPointError(NOT_FINITE)
+                system, loss = _NormalEquations(G, g, self._metric(lambda: diag)), loss.item()
+            info = self._search(system, loss, lambda: self._objective_chunked(residual_chunks))
+            if not info.accepted:
+                self._restore(snap, full=False)
+            return info
+        except BaseException:
+            self._restore(snap, full=True)
+            raise
 
     def _chunked_operator(self, kept: _KeptChunks, chunks: Callable[[], Iterable[Any]]) -> TapeOperator:
         """The Jacobian over all chunks at the current parameters, which may change afterwards."""
@@ -1909,7 +2022,7 @@ class LevenbergMarquardt:
             if not self._visit(counts, chunks, lambda r, J, loss: call(J), factors=True):
                 raise ValueError("the number of residual points differs between calls of the closure")
 
-        rows, device = sum(len(r) for r in kept.r), self.params[0].device
+        rows, device = sum(len(r) for r in kept.r), kept.device
         return TapeOperator(
             (), self.solve_dtype, source=source, num_rows=rows, num_params=self.num_params, device=device
         )
@@ -1918,6 +2031,7 @@ class LevenbergMarquardt:
         self, system, loss: float, objective: Callable[[], float], correct: Callable | None = None
     ) -> StepInfo:
         base = self._read()
+        start_damping = self.damping
         ratio, trials = float("nan"), 0
         try:
             while trials < self.max_trials:
@@ -1936,6 +2050,8 @@ class LevenbergMarquardt:
                     break
                 self.damping = min(self.damping * self._growth, self.max_damping)
                 self._growth *= 2
+            self.damping = min(self.damping, max(start_damping * 10.0, 1e2))
+            self._growth = 2.0
             return StepInfo(loss, loss, False, self.damping, ratio, trials)
         finally:
             if base is not None:  # rejected, or the closure raised
@@ -2045,16 +2161,24 @@ def balance_blocks(
     params = [p for p in model.parameters() if p.requires_grad]
     if not params:
         raise ValueError("model has no trainable parameters")
+    if any(p.is_complex() for p in params):
+        raise ValueError(
+            "parameters must be real; represent complex fields with real channels and complex_output=True"
+        )
     names, tensors, tape = None, blocks, None
     with torch.enable_grad():
         if callable(blocks):
             with LinearTape(model, params) as tape:
                 tensors = blocks()
-        if isinstance(tensors, Mapping):
-            names, tensors = list(tensors), list(tensors.values())
-        tensors = LevenbergMarquardt._blocks(tensors)
-        scaled = LevenbergMarquardt._normalize(tensors)
-        traces = _block_traces(scaled, params, tape)
+        try:
+            if isinstance(tensors, Mapping):
+                names, tensors = list(tensors), list(tensors.values())
+            tensors = LevenbergMarquardt._blocks(tensors)
+            scaled = LevenbergMarquardt._normalize(tensors)
+            traces = _block_traces(scaled, params, tape)
+        finally:
+            if tape is not None:
+                tape.clear()
     if not all(math.isfinite(t) for t in traces):
         raise FloatingPointError(NOT_FINITE)
     logs = [-math.log(t + eps) if t > 0 else None for t in traces]

@@ -44,10 +44,10 @@ class StructureError(RuntimeError):
 
 def _as_rows(r: Tensor) -> Tensor:
     """Real ``(N, K)`` view of a residual block of shape ``(N, ...)``."""
-    if r.is_complex():
-        r = torch.view_as_real(r)
     if r.ndim == 0:
         raise ValueError("residuals must keep a leading axis over points; got a scalar")
+    if r.is_complex():
+        r = torch.view_as_real(r)
     return r.reshape(r.shape[0], -1)
 
 
@@ -189,6 +189,10 @@ class LinearTape:
 
     def __init__(self, model: nn.Module, params: Sequence[nn.Parameter]):
         self.params = list(params)
+        if any(p.is_complex() for p in self.params):
+            raise ValueError(
+                "parameters must be real; represent complex fields with real channels and complex_output=True"
+            )
         self.offsets, total = {}, 0
         for p in self.params:
             self.offsets[id(p)] = total
@@ -214,6 +218,8 @@ class LinearTape:
         for h in self._handles:
             h.remove()
         self._handles = []
+        if exc[0] is not None:
+            self.clear()
 
     def clear(self) -> None:
         """Drop the recorded calls and the graph they keep alive."""
@@ -238,7 +244,10 @@ class LinearTape:
         """Jacobian of ``stack_residuals(blocks)``, shape ``(M, P)``."""
         extra = self._check()
         rows = [_as_rows(r) for r in blocks]
-        J = rows[0].new_empty(sum(r.numel() for r in rows), self.num_params)
+        dtype = rows[0].dtype
+        for row in rows[1:]:
+            dtype = torch.promote_types(dtype, row.dtype)
+        J = rows[0].new_empty(sum(r.numel() for r in rows), self.num_params, dtype=dtype)
         start = 0
         for r in rows:
             n, k = r.shape
@@ -794,6 +803,7 @@ def check_jacobian(J: Tensor | CotangentCache, r: Tensor, params: Sequence[nn.Pa
     exact = torch.cat(
         [r.new_zeros(p.numel()) if g is None else g.reshape(-1) for g, p in zip(grads, params, strict=True)]
     )
-    product = J.mT @ v if isinstance(J, Tensor) else J.vjp(v.to(J.dtype)).to(exact)
+    product = J.mT @ v.to(J.dtype) if isinstance(J, Tensor) else J.vjp(v.to(J.dtype))
+    product = product.to(exact)
     scale = exact.norm().clamp_min(torch.finfo(r.dtype).tiny)
     return ((product - exact).norm() / scale).item()

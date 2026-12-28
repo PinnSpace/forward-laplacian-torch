@@ -268,6 +268,11 @@ def _shift_dims(dims, ndim: int) -> tuple[int, ...]:
     return tuple(_shift_dim(d, ndim) for d in dims)
 
 
+def _require_real(jet: Jet, name: str) -> None:
+    if jet.data.is_complex():
+        raise NotImplementedError(f"{name} is only supported for real jets; apply as_complex() after it")
+
+
 def _check_index(key: tuple, ndim: int) -> None:
     """Raise unless indexing a jet with ``key`` leaves the first axis, over points, as it is."""
 
@@ -545,6 +550,8 @@ def _silu(x, third=False):
 
 
 def _gelu(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("gelu is only supported for real jets")
     pdf = torch.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
     cdf = 0.5 * torch.erfc(-x / math.sqrt(2))
     out = x * cdf, cdf + x * pdf, pdf * (2 - x * x)
@@ -552,6 +559,8 @@ def _gelu(x, third=False):
 
 
 def _gelu_tanh(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("gelu is only supported for real jets")
     c, k = math.sqrt(2 / math.pi), 0.044715
     t = torch.tanh(c * (x + k * x**3))
     s = 1 - t * t
@@ -601,10 +610,14 @@ def _sqrt(x, third=False):
 
 
 def _softplus(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("softplus is only supported for real jets")
     return (torch.nn.functional.softplus(x), *_sigmoid(x, third)[: 3 if third else 2])
 
 
 def _mish(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("mish is only supported for real jets")
     # f is 0 and x to rounding, and its derivatives constant, long before these bounds. They only
     # keep an infinite x from meeting a zero.
     x = x.clamp(min=-1000)
@@ -624,12 +637,16 @@ def _gauss(x):
 
 
 def _erf(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("erf is only supported for real jets")
     y, p = _gauss(x)
     out = torch.erf(x), p, -2 * y * p
     return (*out, (4 * y * y - 2) * p) if third else out
 
 
 def _erfc(x, third=False):
+    if x.is_complex():
+        raise NotImplementedError("erfc is only supported for real jets")
     y, p = _gauss(x)
     out = torch.erfc(x), -p, 2 * y * p
     return (*out, (2 - 4 * y * y) * p) if third else out
@@ -724,6 +741,12 @@ def _softplus_rule(jet: Jet, beta: float = 1, threshold: float = 20) -> Jet:
 def _linear(jet, weight, bias=None):
     if isinstance(weight, Jet) or isinstance(bias, Jet):
         raise NotImplementedError("linear layers need x-independent weights")
+    if (isinstance(weight, Tensor) and weight.is_complex()) or (
+        isinstance(bias, Tensor) and bias.is_complex()
+    ):
+        raise NotImplementedError(
+            "linear and convolution layers need real weights; represent complex fields with real channels"
+        )
     return jet.linear(weight, bias)
 
 
@@ -759,6 +782,12 @@ def _conv(fn: Callable, axes: int) -> Callable:
     def rule(jet, weight, bias=None, *args, **kwargs) -> Jet:
         if isinstance(weight, Jet) or isinstance(bias, Jet):
             raise NotImplementedError("convolutions need x-independent weights")
+        if (isinstance(weight, Tensor) and weight.is_complex()) or (
+            isinstance(bias, Tensor) and bias.is_complex()
+        ):
+            raise NotImplementedError(
+                "linear and convolution layers need real weights; represent complex fields with real channels"
+            )
         if jet.ndim != axes + 2:
             raise NotImplementedError(
                 f"a convolution over {axes} axes needs (points, channels, ...), got {jet}"
@@ -789,12 +818,18 @@ def _normalize(u: Jet, dims: tuple[int, ...], weight, bias, eps: float) -> Jet:
 
 
 def _layer_norm(jet, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True) -> Jet:
+    _require_real(jet, "LayerNorm")
+    if any(isinstance(t, Tensor) and t.is_complex() for t in (weight, bias)):
+        raise NotImplementedError("LayerNorm is only supported for real parameters")
     dims = _normalized_dims(jet, normalized_shape)
     centered = jet._new(jet.data - jet.data.mean(dims, keepdim=True))
     return _normalize(centered, dims, weight, bias, eps)
 
 
 def _rms_norm(jet, normalized_shape, weight=None, eps=None) -> Jet:
+    _require_real(jet, "RMSNorm")
+    if isinstance(weight, Tensor) and weight.is_complex():
+        raise NotImplementedError("RMSNorm is only supported for real parameters")
     dims = _normalized_dims(jet, normalized_shape)
     return _normalize(jet, dims, weight, None, torch.finfo(jet.dtype).eps if eps is None else eps)
 
@@ -802,6 +837,9 @@ def _rms_norm(jet, normalized_shape, weight=None, eps=None) -> Jet:
 def _batch_norm(
     jet, running_mean, running_var, weight=None, bias=None, training=False, momentum=0.1, eps=1e-5
 ) -> Jet:
+    _require_real(jet, "BatchNorm")
+    if any(isinstance(t, Tensor) and t.is_complex() for t in (running_mean, running_var, weight, bias)):
+        raise NotImplementedError("BatchNorm is only supported for real parameters")
     if training or running_mean is None or running_var is None:
         raise NotImplementedError("batch normalization mixes the points; use eval() with running statistics")
     if jet.ndim < 2:
@@ -848,6 +886,7 @@ def _from_end(dim, ndim: int) -> tuple[int, ...]:
 
 
 def _logsumexp(jet: Jet, dim, keepdim: bool = False) -> Jet:
+    _require_real(jet, "logsumexp")
     dims = _from_end(dim, jet.ndim)
     p, masked, safe = _safe_softmax(jet.value, dims)
     value = torch.logsumexp(safe, dims, keepdim=True).masked_fill(masked.all(dims, keepdim=True), -math.inf)
@@ -857,6 +896,7 @@ def _logsumexp(jet: Jet, dim, keepdim: bool = False) -> Jet:
 
 def _softmax(jet: Jet, dim: int | None = None, dtype: torch.dtype | None = None) -> Jet:
     """A group of nothing but ``-inf`` gives zeros instead of ``nan``."""
+    _require_real(jet, "softmax")
     dims = _from_end(dim, jet.ndim)
     jet = jet if dtype is None else jet._new(jet.data.to(dtype))
     p = _safe_softmax(jet.value, dims)[0]
@@ -865,6 +905,7 @@ def _softmax(jet: Jet, dim: int | None = None, dtype: torch.dtype | None = None)
 
 
 def _log_softmax(jet: Jet, dim: int | None = None, dtype: torch.dtype | None = None) -> Jet:
+    _require_real(jet, "log_softmax")
     dims = _from_end(dim, jet.ndim)
     jet = jet if dtype is None else jet._new(jet.data.to(dtype))
     p, masked, safe = _safe_softmax(jet.value, dims)
@@ -948,6 +989,11 @@ def _einsum(equation: str, *operands) -> Jet:
 def _attention(
     query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
 ) -> Jet:
+    if any(
+        isinstance(t, (Jet, Tensor)) and (t.data if isinstance(t, Jet) else t).is_complex()
+        for t in (query, key, value)
+    ):
+        raise NotImplementedError("scaled_dot_product_attention is only supported for real jets")
     if dropout_p != 0:
         raise NotImplementedError("attention with dropout is random; use dropout_p=0")
     if enable_gqa:
@@ -1103,6 +1149,8 @@ def as_complex(out):
     phases or envelopes before the derivatives are read off.
     """
     data = out.data if isinstance(out, Jet) else out
+    if data.is_complex():
+        raise ValueError("input to as_complex is already complex")
     if data.shape[-1] % 2:
         raise ValueError(f"need an even number of channels, got {data.shape[-1]}")
     z = torch.view_as_complex(data.reshape(*data.shape[:-1], data.shape[-1] // 2, 2).contiguous())

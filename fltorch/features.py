@@ -127,6 +127,9 @@ class _Constants(nn.Module):
         self._exact: dict[str, Tensor] = {}
 
     def _constant(self, name: str, value) -> None:
+        raw = torch.as_tensor(value)
+        if raw.is_complex():
+            raise ValueError(f"{type(self).__name__} expects real values for {name}, got {raw.dtype}")
         exact = torch.as_tensor(value, dtype=torch.float64).detach()
         self._exact[name] = exact.cpu()
         self.register_buffer(name, exact.to(torch.get_default_dtype()))
@@ -278,6 +281,10 @@ class AffineModel(_Constants):
     @classmethod
     def from_data(cls, net: nn.Module, x: Tensor, y: Tensor) -> AffineModel:
         """Means and standard deviations over the first axis; constant columns keep their size."""
+        if x.is_complex() or y.is_complex():
+            raise ValueError(
+                "AffineModel expects real inputs and targets; split complex fields into real channels"
+            )
 
         def stats(t: Tensor) -> tuple[Tensor, Tensor]:
             t = t.detach().to(torch.float64)
