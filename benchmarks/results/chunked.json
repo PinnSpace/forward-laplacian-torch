@@ -6,108 +6,204 @@
   "cpu": "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz",
   "threads": 8,
   "date": "2026-12-28",
-  "cpu_load_percent": 12.4,
+  "cpu_load_percent": 4.6,
   "gpu": "NVIDIA GeForce RTX 2080",
   "cuda": "12.8",
-  "gpu_load_percent": 1.0,
-  "gpu_memory_used_mib": 958.0
+  "gpu_load_percent": 0.0,
+  "gpu_memory_used_mib": 539.0
  },
  "rows": [
   {
+   "device": "cpu",
+   "points": 4096,
+   "params": 1249,
+   "method": "step",
+   "ms": 59.984000000440574,
+   "peak_mib": 92.2197494506836
+  },
+  {
+   "device": "cpu",
+   "points": 4096,
+   "params": 1249,
+   "method": "step_chunked",
+   "ms": 64.08455000018876,
+   "peak_mib": 36.223907470703125
+  },
+  {
+   "device": "cpu",
+   "points": 4096,
+   "params": 2641,
+   "method": "step",
+   "ms": 219.56190000037168,
+   "peak_mib": 242.30560874938965
+  },
+  {
+   "device": "cpu",
+   "points": 4096,
+   "params": 2641,
+   "method": "step_chunked",
+   "ms": 219.31519999998272,
+   "peak_mib": 159.7834072113037
+  },
+  {
+   "device": "cpu",
+   "points": 16384,
+   "params": 1249,
+   "method": "step",
+   "ms": 209.58489999975427,
+   "peak_mib": 362.8759994506836
+  },
+  {
+   "device": "cpu",
+   "points": 16384,
+   "params": 1249,
+   "method": "step_chunked",
+   "ms": 219.4472000001042,
+   "peak_mib": 36.223907470703125
+  },
+  {
+   "device": "cpu",
+   "points": 16384,
+   "params": 2641,
+   "method": "step",
+   "ms": 663.4610999999495,
+   "peak_mib": 636.8767318725586
+  },
+  {
+   "device": "cpu",
+   "points": 16384,
+   "params": 2641,
+   "method": "step_chunked",
+   "ms": 642.5844000004872,
+   "peak_mib": 159.7834072113037
+  },
+  {
+   "device": "cpu",
+   "points": 32768,
+   "params": 1249,
+   "method": "step",
+   "ms": 420.947999999953,
+   "peak_mib": 723.7509994506836
+  },
+  {
+   "device": "cpu",
+   "points": 32768,
+   "params": 1249,
+   "method": "step_chunked",
+   "ms": 427.02079999980924,
+   "peak_mib": 36.223907470703125
+  },
+  {
+   "device": "cpu",
+   "points": 32768,
+   "params": 2641,
+   "method": "step",
+   "ms": 1380.0940999999511,
+   "peak_mib": 1271.7517318725586
+  },
+  {
+   "device": "cpu",
+   "points": 32768,
+   "params": 2641,
+   "method": "step_chunked",
+   "ms": 1352.5276999998823,
+   "peak_mib": 159.7834072113037
+  },
+  {
    "device": "cuda",
    "points": 4096,
    "params": 1249,
    "method": "step",
-   "ms": 17.881600004329812,
-   "peak_mib": 109.1875
+   "ms": 15.133099999729893,
+   "peak_mib": 118.1875
   },
   {
    "device": "cuda",
    "points": 4096,
    "params": 1249,
    "method": "step_chunked",
-   "ms": 64.27840000105789,
-   "peak_mib": 39.07275390625
+   "ms": 37.390899999991234,
+   "peak_mib": 58.55322265625
   },
   {
    "device": "cuda",
    "points": 4096,
    "params": 2641,
    "method": "step",
-   "ms": 30.5168999984744,
-   "peak_mib": 209.71875
+   "ms": 23.169550000147865,
+   "peak_mib": 224.21875
   },
   {
    "device": "cuda",
    "points": 4096,
    "params": 2641,
    "method": "step_chunked",
-   "ms": 188.65139999979874,
-   "peak_mib": 160.57373046875
+   "ms": 85.57550000023184,
+   "peak_mib": 160.57275390625
   },
   {
    "device": "cuda",
    "points": 16384,
    "params": 1249,
    "method": "step",
-   "ms": 45.95780000090599,
-   "peak_mib": 432.875
+   "ms": 35.15100000004168,
+   "peak_mib": 468.875
   },
   {
    "device": "cuda",
    "points": 16384,
    "params": 1249,
    "method": "step_chunked",
-   "ms": 217.5227999978233,
-   "peak_mib": 39.07275390625
+   "ms": 116.0293000002639,
+   "peak_mib": 58.55322265625
   },
   {
    "device": "cuda",
    "points": 16384,
    "params": 2641,
    "method": "step",
-   "ms": 81.28679999936139,
-   "peak_mib": 838.875
+   "ms": 63.06184999994002,
+   "peak_mib": 892.875
   },
   {
    "device": "cuda",
    "points": 16384,
    "params": 2641,
    "method": "step_chunked",
-   "ms": 673.3779999995022,
-   "peak_mib": 160.57373046875
+   "ms": 242.02129999957833,
+   "peak_mib": 160.57275390625
   },
   {
    "device": "cuda",
    "points": 32768,
    "params": 1249,
    "method": "step",
-   "ms": 80.47980000264943,
-   "peak_mib": 865.75
+   "ms": 65.74914999964676,
+   "peak_mib": 938.75
   },
   {
    "device": "cuda",
    "points": 32768,
    "params": 1249,
    "method": "step_chunked",
-   "ms": 411.9924999977229,
-   "peak_mib": 39.07275390625
+   "ms": 221.4721999998801,
+   "peak_mib": 58.55322265625
   },
   {
    "device": "cuda",
    "points": 32768,
    "params": 2641,
    "method": "step",
-   "ms": 144.156499998644,
-   "peak_mib": 1678.0
+   "ms": 117.7825999993729,
+   "peak_mib": 1786.0
   },
   {
    "device": "cuda",
    "points": 32768,
    "params": 2641,
    "method": "step_chunked",
-   "ms": 1337.3181999995722,
-   "peak_mib": 160.57373046875
+   "ms": 449.17330000043876,
+   "peak_mib": 160.57275390625
   }
  ]
 }

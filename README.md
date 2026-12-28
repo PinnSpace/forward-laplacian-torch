@@ -3,7 +3,7 @@
 Second-order PDE operators and second-order optimisation for small PyTorch networks.
 
 - **Forward Laplacian.** Value, gradient and `Δf`, or any `½ tr(A ∇²f) + b · ∇f`, in one forward pass and without a Hessian. Your `nn.Module` runs unchanged.
-- **Levenberg–Marquardt / damped Gauss–Newton.** Exact `P × P` or Woodbury `N × N` solve, with adaptive damping. A step that does not lower the loss is undone.
+- **Levenberg–Marquardt / damped Gauss–Newton.** Exact `P × P`, Woodbury `N × N` or matrix-free conjugate gradients, with adaptive damping. A step that does not lower the loss is undone.
 - **Real and complex fields.** Two output channels are read as `ψ = u + iv`, for example for the time-dependent Schrödinger equation.
 
 ## Installation
@@ -17,6 +17,8 @@ Or directly from GitHub:
 ```bash
 pip install git+https://github.com/PinnSpace/forward-laplacian-torch
 ```
+
+What to change when a problem is too large, too slow or does not converge is in the [tuning guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md).
 
 The only dependency is PyTorch. Developed and tested with Python 3.13 and PyTorch 2.11, on CPU and CUDA.
 
@@ -75,9 +77,18 @@ residual = 1j * dpsi[..., 2] + 0.5 * lap - V * psi
 
 `value` and `lap` have shape `(N, m)` and `grad` has shape `(N, m, d)`.
 
-Supported: `nn.Linear`, `tanh`, `silu`, `gelu` (both forms), `sin`, `cos`, `exp`, `sigmoid`, `softplus`, `log`, `sqrt`, `square`, `reciprocal`, scalar powers, `+ - * /`, `torch.cat`, `torch.stack`, feature slicing, feature sums and `reshape(-1, ...)` of the feature axes. Skip connections, products of networks and networks shared between particles therefore work. Anything else raises `NotImplementedError`; add your own function with `jet.apply(f, df, d2f)`.
+Supported operations:
 
-Helper modules: `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatures`, `BoundaryLayerFeatures` (exponential profiles at the walls) and `BoxEnvelope` (exact zero Dirichlet values).
+- **Elementwise:** `tanh`, `sigmoid`, `silu`, `gelu` (both forms), `mish`, `softplus`, `sin`, `cos`, `sinh`, `cosh`, `asinh`, `atan`, `erf`, `erfc`, `exp`, `expm1`, `log`, `log1p`, `sqrt`, `rsqrt`, `square`, `reciprocal`, scalar powers and `+ - * /`.
+- **Layers:** `nn.Linear`, `nn.Conv1d` to `nn.Conv3d`, `AvgPool`, `AdaptiveAvgPool`, `LayerNorm`, `RMSNorm`, `BatchNorm` in `eval()` mode, `softmax`, `log_softmax`, `logsumexp`.
+- **Products:** `matmul`, `bmm`, `einsum` with up to two network-dependent factors, `scaled_dot_product_attention`.
+- **Shape:** `cat`, `stack`, indexing, `reshape`, `view`, `transpose`, `permute`, `split`, `roll`, `F.pad`, `sum`, `mean` and similar, on all axes except the first one, over points.
+
+Skip connections, products of networks, attention and networks shared between particles therefore work. Anything else raises `NotImplementedError`; add your own function with `jet.apply(f, df, d2f)`.
+
+If the input is wider than the first layer, `forward_laplacian` propagates only as many directions as that layer has outputs. This is exact and automatic for an `nn.Sequential` and large batches.
+
+Helper modules: `mlp`, `ModifiedMLP` (gated), `RWFLinear` (random weight factorisation), `AffineModel` (inputs and outputs in units of order one), `PairFeatures` (exchange and parity symmetry), `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatures`, `BoundaryLayerFeatures` (exponential profiles at the walls) and `BoxEnvelope` (exact zero Dirichlet values).
 
 ## Optimiser
 
@@ -87,12 +98,31 @@ Helper modules: `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatu
 δ = -D⁻¹ Jᵀ (J D⁻¹ Jᵀ + λI)⁻¹ r
 ```
 
-whichever system is smaller (`solver="auto"`).
+whichever system is smaller (`solver="auto"`). For large networks, `solver="cg"` needs neither matrix.
 
-- The Jacobian takes one backward pass per residual component, not per point. This requires that residual row `n` depends only on point `n` and that the parameters belong to `nn.Linear` layers, which may be applied to several particles or pairs per point. Up to 64 other parameters, such as unknown PDE coefficients, are handled with two extra backward passes each. The first step checks it against autograd; if it fails, a slower general Jacobian is used and a warning is issued.
+- The Jacobian takes one backward pass per residual component, not per point. This requires that residual row `n` depends only on point `n` and that the parameters belong to `nn.Linear`, `RWFLinear`, `LayerNorm`, `RMSNorm` or convolution layers, which may be applied to several particles or pairs per point. Up to 64 other parameters, such as unknown PDE coefficients, are handled with two extra backward passes each. The first step checks it against autograd; if it fails, a slower general Jacobian is used and a warning is issued.
 - The closure is re-evaluated at trial parameters. Resample points between steps, not inside the closure.
 - Monotone decrease holds on the current points. It is not a guarantee about generalisation error.
-- On CUDA, large `float64` systems are factorised in `float32` and solved to `float64` accuracy by preconditioned conjugate gradients. If that does not converge, the step falls back to a `float64` factorisation. `mixed_precision=False` turns this off.
+- With fewer residuals than parameters, `step()` does not store a Jacobian above 64 MiB if its factors are much smaller. `J D⁻¹ Jᵀ` is then summed over blocks of parameters, and for layers without derivative channels, as in boundary terms, it is a product of two small kernels.
+- On CUDA, large `float64` systems are scaled to unit columns, factorised in `float32` and solved to `float64` accuracy by preconditioned conjugate gradients. If that does not converge, the step falls back to a `float64` factorisation. `mixed_precision=False` turns this off.
+
+### Large networks
+
+`solver="cg"` solves for the step by conjugate gradients from products `Jᵀ(J v)`, with a K-FAC preconditioner from 4096 parameters on (`cg_precond="auto"`; `"nystrom"` is the alternative). `trust_radius` limits the length of a step after Steihaug. It works with `step` and `step_chunked`, needs no `P²` memory and pays off from a few thousand points:
+
+```python
+opt = fl.LevenbergMarquardt(net.float(), solver="cg")
+```
+
+Keep the default `scaling="identity"` with it, and normalise with `AffineModel` instead.
+
+### Options for hard problems
+
+- `loss="huber"`, `"cauchy"` or `"charbonnier"` with `loss_scale` limits the influence of outliers by iterative reweighting.
+- `damping="auto"` takes the initial damping from the Jacobian. `scaling="marquardt"` makes steps invariant to parameter scale; `"marquardt_decay"` also forgets large early curvature.
+- `geodesic=True` adds a second-order correction to every step.
+- `balance_blocks(net, closure)` returns weights for the residual blocks from their neural tangent kernels.
+- `opt.resampled()` drops stale curvature after the distribution of the points has changed.
 
 ### Choosing points and precision
 
@@ -133,9 +163,9 @@ def chunks():  # called several times per step; return a fresh iterator each tim
 info = opt.step_chunked(chunks)
 ```
 
-The step and loss equal those of `step()`: the mean of each block is taken over all its points, also when the last chunk is smaller. The price is time on a GPU, because `JᵀJ` has to be formed in `float64`. Use `step()` as long as `J` fits in memory.
+The step and loss equal those of `step()`: the mean of each block is taken over all its points, also when the last chunk is smaller. The price is time on a GPU, because `JᵀJ` is needed in `float64` accuracy. GPUs with tensor cores form it from `float16` products added up in `float32`, by an error-free splitting. Use `step()` as long as `J` fits in memory, and `solver="cg"` if `P²` does not.
 
-`fit_sequential(model, windows, make_residuals, steps=...)` trains over causal time windows. Each window starts from the previous network and takes its initial condition from it. No first-order warm-up is needed.
+`fit_sequential(model, windows, make_residuals, steps=...)` trains over causal time windows. Each window starts from the previous network and takes its initial condition from it. No first-order warm-up is needed. The windows can also be values of a parameter, for continuation in a stiff problem.
 
 ## Accuracy
 
@@ -145,7 +175,7 @@ The `P × P` and Woodbury steps are required to agree to the same tolerance at m
 
 ## Benchmarks
 
-Intel i7-9700K (8 threads), NVIDIA RTX 2080 8 GB, Windows 11, Python 3.13.5, PyTorch 2.11.0+cu128. All numbers are measured by [`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py). Raw data and the remaining tables are in [`benchmarks/results/tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md). The CPU rows and the convergence runs were measured with version 0.1.1. The CUDA rows are newer and include the mixed-precision solver, which the convergence runs do not.
+Intel i7-9700K (8 threads), NVIDIA RTX 2080 8 GB, Windows 11, Python 3.13.5, PyTorch 2.11.0+cu128. All numbers are measured by [`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py). Raw data and the remaining tables are in [`benchmarks/results/tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md). The convergence runs were measured with version 0.1.1, without the mixed-precision solver; everything else with the current code.
 
 ### Laplacian
 
@@ -155,27 +185,27 @@ CPU, 1024 points:
 
 | d | fltorch | double autograd | `torch.func` hessian | `torch.func` jvp of grad |
 |---:|---:|---:|---:|---:|
-| 2 | **6.1** / 11 | 7.5 / 15 | 12.8 / 14 | 11.9 / 14 |
-| 4 | **7.4** / 16 | 13.4 / 27 | 14.9 / 23 | 13.9 / 23 |
-| 8 | **10.3** / 27 | 24.9 / 50 | 21.9 / 42 | 21.3 / 41 |
-| 16 | **19.9** / 47 | 48.3 / 97 | 43.7 / 78 | 40.5 / 77 |
-| 32 | **39.4** / 91 | 97.4 / 192 | 91.1 / 153 | 86.1 / 149 |
+| 2 | **5.4** / 14 | 7.7 / 15 | 13.2 / 14 | 12.3 / 14 |
+| 4 | **6.5** / 19 | 13.7 / 27 | 15.4 / 23 | 14.3 / 23 |
+| 8 | **9.0** / 29 | 25.7 / 50 | 22.5 / 42 | 21.1 / 41 |
+| 16 | **16.5** / 47 | 50.0 / 97 | 43.3 / 78 | 40.5 / 77 |
+| 32 | **30.9** / 83 | 100.0 / 192 | 89.1 / 153 | 86.3 / 149 |
 
 CUDA, 16384 points:
 
 | d | fltorch | double autograd | `torch.func` hessian | `torch.func` jvp of grad |
 |---:|---:|---:|---:|---:|
-| 2 | **8.1** / 177 | 12.1 / 245 | 16.7 / 228 | 14.3 / 228 |
-| 4 | **9.6** / 258 | 19.3 / 430 | 18.4 / 373 | 17.3 / 372 |
-| 8 | **13.7** / 422 | 35.1 / 804 | 24.9 / 664 | 25.8 / 660 |
-| 16 | **21.8** / 755 | 66.6 / 1563 | 43.6 / 1252 | 43.3 / 1236 |
-| 32 | **37.7** / 1446 | 131.1 / 3130 | 79.5 / 2452 | 81.8 / 2388 |
+| 2 | **6.1** / 224 | 9.8 / 245 | 13.8 / 228 | 13.1 / 228 |
+| 4 | **7.6** / 304 | 17.1 / 430 | 16.3 / 373 | 15.6 / 372 |
+| 8 | **11.0** / 465 | 31.8 / 804 | 22.4 / 664 | 22.6 / 660 |
+| 16 | **17.8** / 749 | 61.1 / 1563 | 39.2 / 1252 | 39.5 / 1236 |
+| 32 | **30.3** / 1324 | 120.1 / 3130 | 74.2 / 2452 | 74.0 / 2388 |
 
 ![Time and peak memory over the input dimension](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/benchmarks/results/derivatives.png)
 
-- Against the faster `torch.func` variant the gain is 1.9 to 2.2 times on the CPU and 1.8 to 2.1 times on the GPU. All methods scale linearly in `d`; the forward Laplacian has the smaller constant.
-- With 1024 points on the GPU, kernel launches dominate and the time does not depend on `d` (about 6 ms, against 14 ms for `torch.func`). Double autograd launches kernels per dimension and reaches 119 ms at `d = 32`.
-- When only the Laplacian is needed, without parameter gradients, double autograd uses *less* memory (62 against 362 MiB at `d = 32`, 16384 points), because it treats one dimension at a time. It takes three times as long.
+- Against the faster `torch.func` variant the gain is 2.2 to 2.8 times on the CPU and 2.0 to 2.4 times on the GPU. All methods scale linearly in `d`; the forward Laplacian has the smaller constant.
+- With 1024 points on the GPU, kernel launches dominate and the time does not depend on `d` (about 5 ms, against 13 ms for `torch.func`). Double autograd launches kernels per dimension and reaches 108 ms at `d = 32`.
+- When only the Laplacian is needed, without parameter gradients, double autograd uses *less* memory (62 against 432 MiB at `d = 32`, 16384 points), because it treats one dimension at a time. It takes three times as long.
 
 ### Levenberg–Marquardt step
 
@@ -183,21 +213,43 @@ Time in ms for 512 residuals of the 4D Helmholtz problem, `float64`:
 
 | P | Jacobian CPU | P×P CPU | Woodbury CPU | Jacobian CUDA | P×P CUDA | Woodbury CUDA |
 |---:|---:|---:|---:|---:|---:|---:|
-| 641 | 4.1 | 3.6 | 2.3 | 6.7 | 4.7 | 4.0 |
-| 2305 | 6.4 | 57 | 5.8 | 6.8 | 11.3 | 7.3 |
-| 4993 | 10.0 | 357 | 12.1 | 6.8 | 31 | 6.5 |
-| 8705 | 14.8 | 1525 | 32 | 6.5 | 90 | 7.6 |
+| 641 | 4.7 | 2.9 | 2.1 | 6.7 | 4.1 | 3.5 |
+| 2305 | 6.4 | 45.8 | 5.3 | 6.7 | 8.1 | 6.6 |
+| 4993 | 8.4 | 326.6 | 10.0 | 6.7 | 22.7 | 5.7 |
+| 8705 | 10.9 | 1340.0 | 16.7 | 6.7 | 67.4 | 6.1 |
 
 With `N ≫ P` the memory of `step` is set by the Jacobian, that of `step_chunked` by the chunk size (1024 points) and `P²`. One full step on CUDA, `float64`, time in ms / peak allocated memory in MiB:
 
 | N | P | `step` | `step_chunked` |
 |---:|---:|---:|---:|
-| 4096 | 1249 | 18 / 109 | 64 / 39 |
-| 16384 | 1249 | 46 / 433 | 218 / 39 |
-| 32768 | 1249 | 80 / 866 | 412 / 39 |
-| 4096 | 2641 | 31 / 210 | 189 / 161 |
-| 16384 | 2641 | 81 / 839 | 673 / 161 |
-| 32768 | 2641 | 144 / 1678 | 1337 / 161 |
+| 4096 | 1249 | 15 / 118 | 37 / 59 |
+| 16384 | 1249 | 35 / 469 | 116 / 59 |
+| 32768 | 1249 | 66 / 939 | 221 / 59 |
+| 4096 | 2641 | 23 / 224 | 86 / 161 |
+| 16384 | 2641 | 63 / 893 | 242 / 161 |
+| 32768 | 2641 | 118 / 1786 | 449 / 161 |
+
+### Stress tests
+
+[`benchmarks/ml_stress.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/ml_stress.py) runs harder cases, [before](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/ml_stress_baseline.json) and [after](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/ml_stress_after.json) the changes since version 0.3.0. Time per call or step / peak memory; one seed unless stated otherwise.
+
+| case | before | after |
+|---|---:|---:|
+| S1: Laplacian and its parameter gradient, `d = 256`, width 64, CPU, 512 points | 188 ms / 453 MiB | 31 ms / 79 MiB |
+| S1: the same on CUDA, 2048 points | 32.5 ms / 1819 MiB | 7.7 ms / 348 MiB |
+| S2b: `N = 8192`, `P = 25081`, Woodbury, `float64` | 535 ms / 3136 MiB (a) | 272 ms / 1139 MiB |
+| S3: `step_chunked`, `N = 32768`, `P = 2641` | 1233 ms / 162 MiB | 449 ms / 162 MiB |
+| S5: Boussinesq `(u, v, p, T)`, 5888 residuals, `P = 1964`, CUDA | 46 ms | 26 ms |
+| S7: architectures and activations with a fast Jacobian | 2 of 12 | 12 of 12 |
+| S8: `step_chunked`, `P = 19329` and `29569`, `N = 32768` | out of memory (b) | 1.3 s / 1.1 GiB and 1.5 s / 2.3 GiB with `solver="cg"` |
+
+(a) Jacobian and solve only; the new number is a whole step. (b) Already at `N = 2048`; the default solver still does.
+
+- **S7.** A step of the `Conv1d` net went from 752 to 7 ms and of the `LayerNorm` MLP from 1122 to 14 ms, compared with nested autograd. The `LayerNorm` rule does not use `F.layer_norm`, whose third derivative is wrong in PyTorch 2.11.
+- **S8.** Poisson problems on centered cubes, fresh points at every step, 15 seconds each. Relative error with `solver="cg"`: 7.9e-4 in 20D and 4.9e-5 in 100D; with the Woodbury solver and `tolerance=1e-3` 4.8e-4 and 4.9e-4. Adam with the best of four learning rates, which was the largest one tried: 6.1e-3 and 3.8e-3.
+- **S9.** On 3 of 3 seeds, a ring of 100 coupled oscillators reaches 3.0e-2 to 3.1e-2, where the best sum over pairs has 2.7e-2, and a bright soliton of the nonlinear Schrödinger equation 1.8e-4 to 2.3e-4. The tests also compare trained networks with an independent fourth-order split-step solver (Yoshida, `complex128`).
+- **S10.** Black-Scholes for 10 and 100 assets with a covariance of rank 5: passing the factor `sigma` instead of `A` makes the residual 3.1 and 27 times faster on CUDA (2.4 and 19 on the CPU), and a whole step in 100D takes 38 instead of 73 ms at the same accuracy (3.4e-3 and 3.3e-3).
+- **S11.** Navier-Stokes, 100 steps in 5 to 6 seconds: velocity errors of 9.4e-5 for the 2D Taylor-Green vortex and 1.2e-4 for the 3D Ethier-Steinman flow, pressure errors of 7.7e-4 and 1.8e-4.
 
 ### Convergence against Adam
 
@@ -215,9 +267,15 @@ The jumps in the Schrödinger curves mark the start of a new time window. Adam i
 
 ## Limitations
 
-- `step()` stores `J` densely, so its memory grows as `N * P`; `step_chunked()` needs `P²` instead. The optimiser is meant for networks with up to roughly `10^4` parameters.
+- `step_chunked()` with the default solver holds several `P × P` matrices in `float64`: 19329 parameters are too many for 8 GB. `solver="cg"` avoids this, but its steps are approximate.
 - `step_chunked()` cannot refine its solution against `J`. In the worst case its relative error grows like `ε ||J||² / λ`.
-- More than 64 parameters outside `nn.Linear` layers require the slower general Jacobian.
+- Fixed points are overfitted in high dimension: in 100D, 2048 fixed points gave a loss of 1e-12 and a relative error of 0.66. Draw new ones at every step.
+- Not every problem can be trained directly. Allen-Cahn with `ε = 0.0025` ends in a wrong solution (error 0.96); continuation in `ε` with `fit_sequential` solves it on 3 of 3 seeds.
+- K-FAC with `scaling="marquardt"` or `"marquardt_decay"` can train much worse than with `"identity"`.
+- `AffineModel.from_data` depends on the sample: its worst seed had an error of 9.9e-4, against 6.8e-4 with known scales.
+- If the input is wider than the first layer and that layer's weights lose full rank, parameter gradients of a loss that contains `grad` are `nan`. Pass `lambda x: net(x)` to avoid this.
+- More than 64 trainable parameters outside the layers listed above, such as those of `BatchNorm`, require the slower general Jacobian.
+- In `float32`, parameters without any effect, such as a common shift of the biases before a `LayerNorm` or the bias of attention keys, have Jacobian columns of up to about 1e-7 relative to the largest instead of zero.
 - `torch.func.jvp` and `jacfwd` cannot differentiate through the elementwise rules; reverse mode can, to any order.
 
 ## Development
@@ -228,6 +286,7 @@ pytest
 python examples/helmholtz_4d.py
 python examples/schrodinger_oscillator.py --dim 1
 python benchmarks/bench.py derivatives   # then lm-step, chunked, convergence, report
+python benchmarks/ml_stress.py           # or --cases S7 S9
 ```
 
 ## License

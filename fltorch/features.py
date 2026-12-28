@@ -9,10 +9,14 @@ import torch
 from torch import Tensor, nn
 
 __all__ = [
+    "AffineModel",
     "BoundaryLayerFeatures",
     "BoxEnvelope",
     "FourierFeatures",
     "FourierTimeEmbedding",
+    "ModifiedMLP",
+    "PairFeatures",
+    "RWFLinear",
     "Sin",
     "mlp",
 ]
@@ -36,15 +40,79 @@ def mlp(sizes: Sequence[int], activation: str = "tanh") -> nn.Sequential:
     """A plain MLP; ``mlp([2, 64, 64, 1])`` has two hidden layers of width 64."""
     if len(sizes) < 2:
         raise ValueError("sizes needs at least an input and an output width")
-    if activation not in _ACTIVATIONS:
-        raise ValueError(f"unknown activation {activation!r}; choose from {sorted(_ACTIVATIONS)}")
     layers: list[nn.Module] = []
     for a, b in zip(sizes[:-1], sizes[1:], strict=True):
-        linear = nn.Linear(a, b)
-        nn.init.xavier_uniform_(linear.weight)
-        nn.init.zeros_(linear.bias)
-        layers += [linear, _ACTIVATIONS[activation]()]
+        layers += [_dense(a, b), _activation(activation)]
     return nn.Sequential(*layers[:-1])
+
+
+def _activation(name: str) -> nn.Module:
+    if name not in _ACTIVATIONS:
+        raise ValueError(f"unknown activation {name!r}; choose from {sorted(_ACTIVATIONS)}")
+    return _ACTIVATIONS[name]()
+
+
+def _dense(a: int, b: int) -> nn.Linear:
+    linear = nn.Linear(a, b)
+    nn.init.xavier_uniform_(linear.weight)
+    nn.init.zeros_(linear.bias)
+    return linear
+
+
+class ModifiedMLP(nn.Module):
+    """The gated MLP of Wang, Teng and Perdikaris (2021).
+
+    Two encoders ``u`` and ``v`` of the input are mixed into every hidden layer after the first,
+    ``h -> (1 - z) u + z v`` with ``z = act(W h + b)``. ``sizes`` is as for :func:`mlp`, with
+    hidden layers of equal width.
+    """
+
+    def __init__(self, sizes: Sequence[int], activation: str = "tanh"):
+        super().__init__()
+        if len(sizes) < 3 or len(set(sizes[1:-1])) != 1:
+            raise ValueError("sizes needs an input, one or more equal hidden widths, and an output")
+        d, width = sizes[:2]
+        self.activation = _activation(activation)
+        self.u, self.v, self.first = _dense(d, width), _dense(d, width), _dense(d, width)
+        self.hidden = nn.ModuleList(_dense(width, width) for _ in sizes[2:-1])
+        self.out = _dense(width, sizes[-1])
+
+    def forward(self, x):
+        h = self.activation(self.first(x))
+        if len(self.hidden) > 0:
+            u, v = self.activation(self.u(x)), self.activation(self.v(x))
+            change = v - u
+            for layer in self.hidden:
+                h = u + self.activation(layer(h)) * change  # one product instead of two
+        return self.out(h)
+
+
+class RWFLinear(nn.Module):
+    """Linear layer with random weight factorisation, ``W = exp(s) V`` (Wang et al., 2022).
+
+    Every output has its own scale, ``s ~ N(mean, std^2)`` at the start, and ``W`` itself starts
+    as in :func:`mlp`.
+    """
+
+    def __init__(
+        self, in_features: int, out_features: int, bias: bool = True, mean: float = 0.5, std: float = 0.1
+    ):
+        super().__init__()
+        self.in_features, self.out_features = in_features, out_features
+        self.s = nn.Parameter(mean + std * torch.randn(out_features, 1))
+        weight = nn.init.xavier_uniform_(torch.empty(out_features, in_features))
+        self.V = nn.Parameter(weight * torch.exp(-self.s.detach()))
+        self.bias = nn.Parameter(torch.zeros(out_features)) if bias else None
+
+    @property
+    def weight(self) -> Tensor:
+        return torch.exp(self.s) * self.V
+
+    def forward(self, x):
+        return nn.functional.linear(x, self.weight, self.bias)
+
+    def extra_repr(self) -> str:
+        return f"{self.in_features}, {self.out_features}, bias={self.bias is not None}"
 
 
 class _Constants(nn.Module):
@@ -114,6 +182,26 @@ class FourierFeatures(nn.Module):
         return torch.cat([torch.cos(phase), torch.sin(phase)], dim=-1)
 
 
+class PairFeatures(nn.Module):
+    """Features of a pair ``(a, b)`` along the last axis: ``a^2 + b^2`` and ``a b``.
+
+    These do not change if ``a`` and ``b`` are swapped or if both change sign.
+    ``symmetric=False`` appends ``a - b``, which changes sign in both cases.
+    """
+
+    def __init__(self, symmetric: bool = True):
+        super().__init__()
+        self.symmetric = symmetric
+        self.out_features = 2 if symmetric else 3
+
+    def forward(self, x):
+        if x.shape[-1] != 2:
+            raise ValueError(f"PairFeatures needs pairs along the last axis, got shape {tuple(x.shape)}")
+        a, b = x[..., :1], x[..., 1:]
+        parts = [torch.square(a) + torch.square(b), a * b]
+        return torch.cat(parts if self.symmetric else [*parts, a - b], dim=-1)
+
+
 class BoundaryLayerFeatures(_Constants):
     """Append ``exp(-(x - lower) / eps)`` and ``exp(-(upper - x) / eps)`` to ``x``.
 
@@ -161,3 +249,53 @@ class BoxEnvelope(_Constants):
             xi = x[..., i : i + 1]
             out = out * ((xi - a) * (b - xi) * (4 / (b - a) ** 2))
         return out
+
+
+class AffineModel(_Constants):
+    """``y_mean + y_scale * net((x - x_mean) / x_scale)``: a network in units of order one.
+
+    Inputs of very different size saturate the activations of a network, and its largest output
+    dominates a least-squares loss; no optimiser recovers from the former. Take the constants
+    from the physical units of the problem, or from data with :meth:`from_data`.
+
+    Train on :meth:`residual`, in which every output counts the same.
+    """
+
+    def __init__(self, net: nn.Module, x_mean, x_scale, y_mean, y_scale):
+        super().__init__()
+        self.net = net
+        for name, value in {
+            "x_mean": x_mean,
+            "x_scale": x_scale,
+            "y_mean": y_mean,
+            "y_scale": y_scale,
+        }.items():
+            self._constant(name, value)
+        for scale in (self.x_scale, self.y_scale):
+            if not bool((scale != 0).all() and torch.isfinite(scale).all()):
+                raise ValueError("scales must be finite and not zero")
+
+    @classmethod
+    def from_data(cls, net: nn.Module, x: Tensor, y: Tensor) -> AffineModel:
+        """Means and standard deviations over the first axis; constant columns keep their size."""
+
+        def stats(t: Tensor) -> tuple[Tensor, Tensor]:
+            t = t.detach().to(torch.float64)
+            scale = t.std(0) if len(t) > 1 else torch.zeros_like(t[0])
+            return t.mean(0), torch.where(scale > 0, scale, torch.ones_like(scale))
+
+        model = cls(net, *stats(x), *stats(y))
+        for name, exact in model._exact.items():  # the network is left as it is
+            model._buffers[name] = exact.to(x if name.startswith("x") else y)
+        return model
+
+    def normalized(self, x):
+        """Output of the network before it is brought to physical units."""
+        return self.net((x - self.x_mean) / self.x_scale)
+
+    def forward(self, x):
+        return self.normalized(x) * self.y_scale + self.y_mean
+
+    def residual(self, x, y):
+        """``(self(x) - y) / y_scale``, without rounding in physical units."""
+        return self.normalized(x) - (y - self.y_mean) / self.y_scale

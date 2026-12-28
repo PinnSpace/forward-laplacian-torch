@@ -21,12 +21,15 @@ without a propagation rule raises ``NotImplementedError``; it is never skipped.
 from __future__ import annotations
 
 import math
+import string
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
+
+from .features import FourierFeatures
 
 __all__ = [
     "Derivatives",
@@ -46,6 +49,20 @@ class Derivatives(NamedTuple):
     """``df_j / dx_i``, shape ``(N, m, d)``, or ``None`` if not requested."""
     lap: Tensor
     """``L f`` (the Laplacian for :func:`forward_laplacian`), shape ``(N, m)``."""
+
+
+# A QR factorisation of the first weights pays off if it saves this many entries per layer.
+QR_MIN_SAVING = {"cpu": 2**18, "cuda": 2**22}
+
+_batched = torch._C._functorch.is_batchedtensor  # true inside torch.func.vmap
+
+
+def _addcmul(out: Tensor, a: Tensor, b: Tensor) -> None:
+    """``out += a * b`` in place; ``vmap`` has no rule for ``addcmul_`` and would loop."""
+    if _batched(out):
+        out.add_(a * b)
+    else:
+        out.addcmul_(a, b)
 
 
 class _Metric:
@@ -76,62 +93,98 @@ class _Metric:
 
     def square(self, t: Tensor) -> Tensor:
         t = self._select(t)
-        plain = self.matrix is None and self.weights is None and not t.is_complex()
-        if plain and t.is_cuda and not torch.is_grad_enabled():
+        if self.plain and t.is_cuda and not t.is_complex() and not torch.is_grad_enabled():
             # Saves the temporary t * t; slower on the CPU. Not for building a graph, since
             # higher derivatives of the norm are wrong where it vanishes.
             return torch.linalg.vector_norm(t, dim=0).square()
         return (t * self._apply(t)).sum(0)
 
+    def at(self, points: slice) -> _Metric:
+        """The same form for a slice of the points."""
+        w, m = self.weights, self.matrix
+        w = w[:, points] if w is not None and w.ndim == 2 else w
+        return _Metric(self.index, w, m[points] if m is not None and m.ndim == 3 else m)
+
     def add_square_vjp(self, out: Tensor, t: Tensor, c: Tensor) -> None:
         """``out += c * d Q(t, t) / d t`` in place."""
         at, c = self._apply(self._select(t)), 2 * c
         if self.index is None:
-            out.addcmul_(at, c)
+            _addcmul(out, at, c)
         elif isinstance(self.index, slice):
-            out[self.index].addcmul_(at, c)
+            _addcmul(out[self.index], at, c)
         else:
             out.index_add_(0, _long(self.index, out), at * c)
+
+    @property
+    def plain(self) -> bool:
+        return self.matrix is None and self.weights is None
 
     @property
     def learnable(self) -> bool:
         return any(c is not None and c.requires_grad for c in (self.weights, self.matrix))
 
 
+def _compose(x: Tensor, metric: _Metric, f: Tensor, df: Tensor, d2f: Tensor) -> tuple[Tensor, Tensor]:
+    """Channels of an elementwise function applied to a jet ``x``, and ``Q(x, x)``."""
+    out, square = x * df, metric.square(x[1:-1])
+    out[0] = f
+    _addcmul(out[-1], d2f, square)
+    return out, square
+
+
+def _compose_vjp(out: Tensor, x: Tensor, metric: _Metric, g: Tensor, square, d2, d3) -> Tensor:
+    """Complete the cotangent of ``x`` in :func:`_compose`, given ``out = g * df``, in place."""
+    g_lap = g[-1]
+    out[0] += d2 * (g[1:] * x[1:]).sum(0) + d3 * g_lap * square
+    metric.add_square_vjp(out[1:-1], x[1:-1], d2 * g_lap)
+    return out
+
+
 class _Elementwise(torch.autograd.Function):
     """``Jet.apply`` with a fused backward pass.
 
-    Only the input is saved, and everything else is recomputed from it, so higher-order
-    differentiation and ``torch.func`` reverse mode remain correct. The metric's tensors
-    are arguments of their own because ``vmap`` has to see them.
+    The derivatives of the function are kept for the backward pass, as outputs because
+    ``vmap`` has to see them. They are constants there, so a backward pass that is itself
+    differentiated computes them again from the input. The metric's tensors are arguments
+    of their own for the same reason.
     """
 
     generate_vmap_rule = True
 
     @staticmethod
     def forward(x, weights, matrix, index, fn):
-        metric = _Metric(index, weights, matrix)
-        f, df, d2f = fn(x[0])
-        out = x * df
-        out[0] = f
-        out[-1].addcmul_(d2f, metric.square(x[1:-1]))
-        return out
+        f, d1, d2, d3 = fn(x[0], third=True)
+        out, square = _compose(x, _Metric(index, weights, matrix), f, d1, d2)
+        return out, square, d1, d2, d3
 
     @staticmethod
     def setup_context(ctx, inputs, output):
         x, weights, matrix, index, fn = inputs
-        ctx.save_for_backward(x, weights, matrix)
+        ctx.mark_non_differentiable(*output[1:])
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, weights, matrix, *output[1:])
         ctx.index, ctx.fn = index, fn
 
     @staticmethod
-    def backward(ctx, g):
-        x, weights, matrix = ctx.saved_tensors
+    def backward(ctx, g, *_):
+        if g is None:
+            return None, None, None, None, None
+        x, weights, matrix, square, d1, d2, d3 = ctx.saved_tensors
         metric = _Metric(ctx.index, weights, matrix)
-        _, d1, d2, d3 = ctx.fn(x[0], third=True)
-        t, g_lap = x[1:-1], g[-1]
-        out = g * d1
-        out[0] += d2 * (g[1:] * x[1:]).sum(0) + d3 * g_lap * metric.square(t)
-        metric.add_square_vjp(out[1:-1], t, d2 * g_lap)
+        if torch.is_grad_enabled():
+            _, d1, d2, d3 = ctx.fn(x[0], third=True)
+            square = metric.square(x[1:-1])
+        # A few points at a time, so that the temporaries stay in the cache of a CPU and add
+        # little to the peak memory of a GPU.
+        n = x.shape[1]
+        chunks = min(n, x.numel() * x.element_size() // (2**25 if x.is_cuda else 2**21))
+        if torch.is_grad_enabled() or x.ndim != 3 or chunks < 2 or _batched(g):
+            return _compose_vjp(g * d1, x, metric, g, square, d2, d3), None, None, None, None
+        out = torch.empty_like(g)
+        for i in range(chunks):
+            s = slice(i * n // chunks, (i + 1) * n // chunks)
+            part = torch.mul(g[:, s], d1[s], out=out[:, s])
+            _compose_vjp(part, x[:, s], metric.at(s), g[:, s], square[s], d2[s], d3[s])
         return out, None, None, None, None
 
 
@@ -162,6 +215,85 @@ class _Linear(torch.autograd.Function):
             g.reshape(-1, g.shape[-1]).mT @ x.reshape(-1, x.shape[-1]) if need_weight else None,
             g[0].reshape(-1, g.shape[-1]).sum(0) if need_bias else None,
         )
+
+
+class _QR(torch.autograd.Function):
+    """Reduced ``W^T = Q R`` of a wide ``W``.
+
+    Functions of ``R^T R = W W^T`` alone, such as a Laplacian, have the cotangent ``Q gR``, which
+    is exact for every ``W``. Only a function that uses ``Q`` as well needs the general rule and
+    ``W`` of full rank; without it the result is ``nan`` instead of silently wrong.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(W):
+        return tuple(torch.linalg.qr(W.mT))
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(*output)
+
+    @staticmethod
+    def backward(ctx, gQ, gR):
+        Q, R = ctx.saved_tensors
+        if gQ is None:
+            return None if gR is None else gR.mT @ Q.mT
+        M = -Q.mT @ gQ if gR is None else gR @ R.mT - Q.mT @ gQ
+        gA = gQ + Q @ (M.triu() + M.triu(1).mT)
+        gA = torch.linalg.solve_triangular(R.mT, gA, upper=False, left=False)
+        pivots = R.detach().diagonal(dim1=-2, dim2=-1).abs()
+        full = pivots.amin(-1) > R.shape[-1] * torch.finfo(R.dtype).eps * pivots.amax(-1)
+        return torch.where(full, gA.mT, math.nan)
+
+
+def _shift_dim(dim: int, ndim: int) -> int:
+    """Axis of ``Jet.data`` for the feature axis ``dim`` of a jet with ``ndim`` axes."""
+    if not -ndim <= dim < ndim:
+        raise IndexError(f"axis {dim} is out of range for a Jet with {ndim} axes")
+    if dim % ndim == 0:
+        raise NotImplementedError("the first axis of a Jet, over points, must stay as it is")
+    return dim % ndim + 1
+
+
+def _shift_dims(dims, ndim: int) -> tuple[int, ...]:
+    """:func:`_shift_dim` for one axis or several; ``None``, for all axes, includes the points."""
+    if dims is None:
+        raise NotImplementedError("name the feature axes; the first axis of a Jet, over points, must stay")
+    dims = (dims,) if isinstance(dims, int) else tuple(dims)
+    if len(dims) == 0:  # which torch reads as all axes
+        raise NotImplementedError("name at least one feature axis of the Jet")
+    return tuple(_shift_dim(d, ndim) for d in dims)
+
+
+def _check_index(key: tuple, ndim: int) -> None:
+    """Raise unless indexing a jet with ``key`` leaves the first axis, over points, as it is."""
+
+    def everything(k) -> bool:
+        return isinstance(k, slice) and k == slice(None)
+
+    first = key[0]
+    if first is not Ellipsis and not everything(first):
+        raise NotImplementedError("index the feature axes of a Jet only, e.g. jet[:, 0] or jet[..., :3]")
+    used, arrays = 0, []  # axes that the key consumes, and where it has index arrays
+    for i, k in enumerate(key):
+        if k is None or k is Ellipsis:
+            continue
+        if isinstance(k, (bool, Jet)):
+            raise NotImplementedError("a Jet cannot be indexed with a bool or a Jet")
+        if isinstance(k, (int, slice)):
+            used += 1
+            continue
+        k = torch.as_tensor(k)
+        used += k.ndim if k.dtype in (torch.bool, torch.uint8) else 1
+        arrays.append(i)
+    if first is Ellipsis and used >= ndim and not everything(key[1]):
+        raise NotImplementedError("the index reaches the first axis of the Jet, over points")
+    between = key[arrays[0] : arrays[-1]] if arrays else ()
+    if any(k is None or k is Ellipsis or isinstance(k, slice) for k in between):
+        raise NotImplementedError("index arrays on separate axes of a Jet would move the axis over points")
 
 
 class Jet:
@@ -208,6 +340,13 @@ class Jet:
     @property
     def device(self) -> torch.device:
         return self.data.device
+
+    @property
+    def mT(self) -> Jet:
+        return self.transpose(-1, -2)
+
+    def dim(self) -> int:
+        return self.ndim
 
     def size(self, dim: int | None = None):
         return self.shape if dim is None else self.shape[dim]
@@ -279,20 +418,28 @@ class Jet:
         d2 = p * (p - 1) * x ** (p - 2) if p not in (0, 1) else zero
         return self.apply(x**p, d1, d2)
 
-    def __getitem__(self, key) -> Jet:
-        """Feature indexing only: ``jet[:, key]`` or ``jet[..., key]``."""
-        ok = isinstance(key, tuple) and len(key) == 2
-        ok = ok and (key[0] is Ellipsis or (key[0] == slice(None) and self.ndim == 2))
-        if not ok:
-            raise NotImplementedError("index a Jet along its last axis, e.g. jet[..., :3]")
-        return self._new(self.data[..., key[1]])
+    def __matmul__(self, other) -> Jet:
+        return _matmul(self, other)
 
-    def sum(self, dim: int = -1, keepdim: bool = False) -> Jet:
-        """Sum over one feature axis; the first axis, over points, cannot be reduced."""
-        dim = dim - self.ndim if dim is not None and dim >= 0 else dim
-        if dim is None or not -self.ndim < dim < 0:
-            raise NotImplementedError("Jet.sum acts on one feature axis, not on the points")
-        return self._new(self.data.sum(dim, keepdim=keepdim))
+    def __rmatmul__(self, other) -> Jet:
+        return _matmul(other, self)
+
+    # -- shape of the feature axes; the first axis, over points, always stays ------
+    def __getitem__(self, key) -> Jet:
+        """Index the feature axes: ``jet[:, key, ...]`` or ``jet[..., key]``."""
+        key = key if isinstance(key, tuple) else (key,)
+        if len(key) == 0:
+            return self
+        _check_index(key, self.ndim)
+        return self._new(self.data[(slice(None), *key)])
+
+    def sum(self, dim: int | Sequence[int] | None = -1, keepdim: bool = False) -> Jet:
+        """Sum over feature axes; the first axis, over points, cannot be reduced."""
+        return self._new(self.data.sum(_shift_dims(dim, self.ndim), keepdim=keepdim))
+
+    def mean(self, dim: int | Sequence[int] | None = None, keepdim: bool = False) -> Jet:
+        """Mean over feature axes."""
+        return self._new(self.data.mean(_shift_dims(dim, self.ndim), keepdim=keepdim))
 
     def reshape(self, *shape) -> Jet:
         """Reshape the feature axes, e.g. ``x.reshape(-1, particles, 3)``."""
@@ -301,6 +448,60 @@ class Jet:
         if len(shape) < 2 or shape[0] not in (-1, n):
             raise NotImplementedError("Jet.reshape must keep the first axis, over points")
         return self._new(self.data.reshape(self.data.shape[0], n, *shape[1:]))
+
+    view = reshape
+
+    def flatten(self, start_dim: int = 0, end_dim: int = -1) -> Jet:
+        return self._new(self.data.flatten(*_shift_dims((start_dim, end_dim), self.ndim)))
+
+    def unflatten(self, dim: int, sizes: Sequence[int]) -> Jet:
+        return self._new(self.data.unflatten(_shift_dim(dim, self.ndim), sizes))
+
+    def unsqueeze(self, dim: int) -> Jet:
+        return self._new(self.data.unsqueeze(_shift_dim(dim, self.ndim + 1)))
+
+    def squeeze(self, dim: int | Sequence[int] | None = None) -> Jet:
+        """Remove feature axes of size one. Without ``dim`` a single point is ambiguous and raises."""
+        if dim is None:
+            dim = [i for i, size in enumerate(self.shape) if size == 1]
+            if not dim:
+                return self
+        return self._new(self.data.squeeze(_shift_dims(dim, self.ndim)))
+
+    def transpose(self, dim0: int, dim1: int) -> Jet:
+        return self._new(self.data.transpose(*_shift_dims((dim0, dim1), self.ndim)))
+
+    def permute(self, *dims) -> Jet:
+        dims = tuple(dims[0]) if len(dims) == 1 and not isinstance(dims[0], int) else dims
+        if len(dims) != self.ndim or dims[0] not in (0, -self.ndim):
+            raise NotImplementedError("Jet.permute must name every axis and keep the first, over points")
+        return self._new(self.data.permute(0, 1, *(_shift_dim(d, self.ndim) for d in dims[1:])))
+
+    def movedim(self, source, destination) -> Jet:
+        n = self.ndim
+        return self._new(self.data.movedim(_shift_dims(source, n), _shift_dims(destination, n)))
+
+    def split(self, split_size, dim: int = 0) -> tuple[Jet, ...]:
+        return tuple(map(self._new, self.data.split(split_size, _shift_dim(dim, self.ndim))))
+
+    def chunk(self, chunks: int, dim: int = 0) -> tuple[Jet, ...]:
+        return tuple(map(self._new, self.data.chunk(chunks, _shift_dim(dim, self.ndim))))
+
+    def unbind(self, dim: int = 0) -> tuple[Jet, ...]:
+        return tuple(map(self._new, self.data.unbind(_shift_dim(dim, self.ndim))))
+
+    def roll(self, shifts, dims=None) -> Jet:
+        dims = _shift_dims(dims, self.ndim)
+        return self._new(self.data.roll((shifts,) if isinstance(shifts, int) else tuple(shifts), dims))
+
+    def index_select(self, dim: int, index: Tensor) -> Jet:
+        return self._new(self.data.index_select(_shift_dim(dim, self.ndim), index))
+
+    def contiguous(self) -> Jet:
+        return self._new(self.data.contiguous())
+
+    def clone(self) -> Jet:
+        return self._new(self.data.clone())
 
     def _last_axis(self, dim: int) -> None:
         if self.ndim < 2 or dim not in (-1, self.ndim - 1):
@@ -403,12 +604,94 @@ def _softplus(x, third=False):
     return (torch.nn.functional.softplus(x), *_sigmoid(x, third)[: 3 if third else 2])
 
 
+def _mish(x, third=False):
+    # f is 0 and x to rounding, and its derivatives constant, long before these bounds. They only
+    # keep an infinite x from meeting a zero.
+    x = x.clamp(min=-1000)
+    s = torch.sigmoid(x)
+    t = torch.tanh(F.softplus(x))
+    p, a = s * (1 - s), 1 - t * t
+    h = t, a * s, a * (p - 2 * t * s * s)
+    if third:
+        h = *h, a * (p * (1 - 2 * s) - 6 * t * s * p + (6 * t * t - 2) * s**3)
+    return (x * t, *_times_x(x.clamp(max=1000), h)[1:])
+
+
+def _gauss(x):
+    """``x`` and ``2 exp(-x^2) / sqrt(pi)``, with ``x`` bounded to where the latter is not zero."""
+    x = x.clamp(-40, 40)
+    return x, 2 / math.sqrt(math.pi) * torch.exp(-x * x)
+
+
+def _erf(x, third=False):
+    y, p = _gauss(x)
+    out = torch.erf(x), p, -2 * y * p
+    return (*out, (4 * y * y - 2) * p) if third else out
+
+
+def _erfc(x, third=False):
+    y, p = _gauss(x)
+    out = torch.erfc(x), -p, 2 * y * p
+    return (*out, (2 - 4 * y * y) * p) if third else out
+
+
+def _unit(x):
+    """``a = 1 / sqrt(1 + x^2)`` and ``x a``, where ``x^2`` may overflow."""
+    if x.is_complex():
+        a = 1 / torch.sqrt(1 + x * x)
+        return a, x * a
+    top = torch.finfo(x.dtype).max
+    x = x.clamp(-top, top)
+    r = torch.hypot(torch.ones_like(x), x)
+    return 1 / r, x / r
+
+
+def _atan(x, third=False):
+    a, u = _unit(x)
+    out = torch.atan(x), a * a, -2 * u * a**3
+    return (*out, 2 * (3 * u * u - a * a) * a**4) if third else out
+
+
+def _asinh(x, third=False):
+    a, u = _unit(x)
+    out = torch.asinh(x), a, -u * a * a
+    return (*out, (3 * u * u - 1) * a**3) if third else out
+
+
+def _sinh(x, third=False):
+    s, c = torch.sinh(x), torch.cosh(x)
+    return (s, c, s, c) if third else (s, c, s)
+
+
+def _cosh(x, third=False):
+    s, c = torch.sinh(x), torch.cosh(x)
+    return (c, s, c, s) if third else (c, s, c)
+
+
+def _log1p(x, third=False):
+    r = 1 / (1 + x)
+    out = torch.log1p(x), r, -r * r
+    return (*out, 2 * r**3) if third else out
+
+
+def _expm1(x, third=False):
+    return (torch.expm1(x), *_exp(x, third)[1:])
+
+
+def _rsqrt(x, third=False):
+    r, q = torch.rsqrt(x), 1 / x
+    out = r, -0.5 * r * q, 0.75 * r * q * q
+    return (*out, -1.875 * r * q**3) if third else out
+
+
 def _elementwise(fn: Callable) -> Callable:
     def rule(jet: Jet, inplace: bool = False) -> Jet:
         metric = jet.metric
         if jet.data.is_complex() or metric.learnable:
             return jet.apply(*fn(jet.value))
-        return jet._new(_Elementwise.apply(jet.data, metric.weights, metric.matrix, metric.index, fn))
+        if not (torch.is_grad_enabled() and jet.data.requires_grad):
+            return jet._new(_compose(jet.data, metric, *fn(jet.value))[0])
+        return jet._new(_Elementwise.apply(jet.data, metric.weights, metric.matrix, metric.index, fn)[0])
 
     return rule
 
@@ -444,6 +727,247 @@ def _linear(jet, weight, bias=None):
     return jet.linear(weight, bias)
 
 
+# -- padding, pooling and convolutions ------------------------------------------
+def _packed(jet: Jet, fn: Callable) -> Tensor:
+    """``jet.data`` after ``fn``, a linear map for each point, with the channels as more points."""
+    channels, n = jet.data.shape[:2]
+    return fn(jet.data.flatten(0, 1)).unflatten(0, (channels, n))
+
+
+def _pad(jet: Jet, pad: Sequence[int], mode: str = "constant", value: float | None = None) -> Jet:
+    if len(pad) // 2 >= jet.ndim:
+        raise NotImplementedError("F.pad reaches the first axis of the Jet, over points")
+    if mode != "constant":
+        return jet._new(_packed(jet, lambda x: F.pad(x, pad, mode)))
+    if not value:
+        return jet._new(F.pad(jet.data, pad))
+    return jet._new(torch.cat([F.pad(jet.data[:1], pad, value=value), F.pad(jet.data[1:], pad)]))
+
+
+def _pool(fn: Callable, axes: int) -> Callable:
+    def rule(jet: Jet, *args, **kwargs) -> Jet:
+        if jet.ndim <= axes:
+            raise NotImplementedError(
+                f"pooling over {axes} axes includes the first axis of {jet}, over points"
+            )
+        return jet._new(_packed(jet, lambda x: fn(x, *args, **kwargs)))
+
+    return rule
+
+
+def _conv(fn: Callable, axes: int) -> Callable:
+    def rule(jet, weight, bias=None, *args, **kwargs) -> Jet:
+        if isinstance(weight, Jet) or isinstance(bias, Jet):
+            raise NotImplementedError("convolutions need x-independent weights")
+        if jet.ndim != axes + 2:
+            raise NotImplementedError(
+                f"a convolution over {axes} axes needs (points, channels, ...), got {jet}"
+            )
+        out = _packed(jet, lambda x: fn(x, weight, None, *args, **kwargs))
+        if bias is not None:
+            out = torch.cat([out[:1] + bias.view(-1, *(1,) * axes), out[1:]])
+        return jet._new(out)
+
+    return rule
+
+
+# -- normalization ---------------------------------------------------------------
+def _normalized_dims(jet: Jet, normalized_shape: Sequence[int]) -> tuple[int, ...]:
+    shape = tuple(normalized_shape)
+    if len(shape) >= jet.ndim:
+        raise NotImplementedError("normalization over the first axis of a Jet mixes the points")
+    if tuple(jet.shape[jet.ndim - len(shape) :]) != shape:
+        raise ValueError(f"expected trailing axes {shape}, got {jet}")
+    return tuple(range(-len(shape), 0))
+
+
+def _normalize(u: Jet, dims: tuple[int, ...], weight, bias, eps: float) -> Jet:
+    """``weight * u / sqrt(mean(u^2) + eps) + bias``."""
+    out = u * _elementwise(_rsqrt)(_elementwise(_square)(u).mean(dims, keepdim=True) + eps)
+    out = out if weight is None else out * weight
+    return out if bias is None else out + bias
+
+
+def _layer_norm(jet, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True) -> Jet:
+    dims = _normalized_dims(jet, normalized_shape)
+    centered = jet._new(jet.data - jet.data.mean(dims, keepdim=True))
+    return _normalize(centered, dims, weight, bias, eps)
+
+
+def _rms_norm(jet, normalized_shape, weight=None, eps=None) -> Jet:
+    dims = _normalized_dims(jet, normalized_shape)
+    return _normalize(jet, dims, weight, None, torch.finfo(jet.dtype).eps if eps is None else eps)
+
+
+def _batch_norm(
+    jet, running_mean, running_var, weight=None, bias=None, training=False, momentum=0.1, eps=1e-5
+) -> Jet:
+    if training or running_mean is None or running_var is None:
+        raise NotImplementedError("batch normalization mixes the points; use eval() with running statistics")
+    if jet.ndim < 2:
+        raise NotImplementedError("batch normalization needs an axis over channels after the points")
+    scale = torch.rsqrt(running_var + eps)
+    scale = scale if weight is None else scale * weight
+    shift = -running_mean * scale
+    shift = shift if bias is None else shift + bias
+    shape = (-1, *(1,) * (jet.ndim - 2))
+    return jet * scale.view(shape) + shift.view(shape)
+
+
+# -- log-sum-exp and softmax -------------------------------------------------------
+def _safe_softmax(x: Tensor, dims: tuple[int, ...]) -> tuple[Tensor, Tensor, Tensor]:
+    """Softmax ``p``, zero wherever ``x`` is ``-inf``; that mask; and ``x`` without all-masked groups.
+
+    ``torch.softmax`` is ``nan`` for a group of nothing but ``-inf``, and so are its derivatives.
+    """
+    masked = x == -math.inf
+    safe = x.masked_fill(masked.all(dims, keepdim=True), 0)
+    if len(dims) == 1:
+        p = torch.softmax(safe, dims[0])
+    else:
+        p = torch.exp(safe - torch.logsumexp(safe, dims, keepdim=True))
+    return p.masked_fill(masked, 0), masked, safe
+
+
+def _softmax_terms(jet: Jet, p: Tensor, dims: tuple[int, ...]) -> tuple[Tensor, Tensor, Tensor]:
+    """Derivative channels of ``s = logsumexp(x)`` and of ``x - s``, and ``Q(x - s, x - s)``.
+
+    Centered, so that nothing is lost where the derivatives of the logits are large but similar.
+    """
+    mean = (p * jet.data[1:]).sum(dims, keepdim=True)
+    centered = jet.data[1:] - mean
+    square = jet.metric.square(centered[:-1])
+    spread = (p * square).sum(dims, keepdim=True)
+    ds = torch.cat([mean[:-1], mean[-1:] + spread])
+    return ds, torch.cat([centered[:-1], centered[-1:] - spread]), square
+
+
+def _from_end(dim, ndim: int) -> tuple[int, ...]:
+    """Feature axes counted from the last one, which is the same for a jet and its data."""
+    return tuple(d - 1 - ndim for d in _shift_dims(dim, ndim))
+
+
+def _logsumexp(jet: Jet, dim, keepdim: bool = False) -> Jet:
+    dims = _from_end(dim, jet.ndim)
+    p, masked, safe = _safe_softmax(jet.value, dims)
+    value = torch.logsumexp(safe, dims, keepdim=True).masked_fill(masked.all(dims, keepdim=True), -math.inf)
+    out = torch.cat([value.unsqueeze(0), _softmax_terms(jet, p, dims)[0]])
+    return jet._new(out if keepdim else out.squeeze(dims))
+
+
+def _softmax(jet: Jet, dim: int | None = None, dtype: torch.dtype | None = None) -> Jet:
+    """A group of nothing but ``-inf`` gives zeros instead of ``nan``."""
+    dims = _from_end(dim, jet.ndim)
+    jet = jet if dtype is None else jet._new(jet.data.to(dtype))
+    p = _safe_softmax(jet.value, dims)[0]
+    _, rest, square = _softmax_terms(jet, p, dims)
+    return jet._new(torch.cat([p.unsqueeze(0), p * rest[:-1], (p * (rest[-1] + square)).unsqueeze(0)]))
+
+
+def _log_softmax(jet: Jet, dim: int | None = None, dtype: torch.dtype | None = None) -> Jet:
+    dims = _from_end(dim, jet.ndim)
+    jet = jet if dtype is None else jet._new(jet.data.to(dtype))
+    p, masked, safe = _safe_softmax(jet.value, dims)
+    value = F.log_softmax(safe, dims[0]).masked_fill(masked, -math.inf)
+    return jet._new(torch.cat([value.unsqueeze(0), _softmax_terms(jet, p, dims)[1]]))
+
+
+# -- products ------------------------------------------------------------------------
+def _matmul(a, b) -> Jet:
+    if isinstance(a, Jet) and isinstance(b, Jet):
+        if a.ndim != b.ndim or a.ndim < 3 or a.shape[0] != b.shape[0]:
+            raise NotImplementedError(
+                f"a product of jets needs matrices (points, ..., rows, columns), got {a} and {b}"
+            )
+        f, g, metric = a.data, b.data, a.metric
+        rest = f[1:] @ g[0] + f[0] @ g[1:]
+        # The sum over directions is part of one matrix product, with them next to the inner axis.
+        s = metric._select(a.tangents).movedim(0, -2).flatten(-2)
+        t = metric._apply(metric._select(b.tangents)).movedim(0, -3).flatten(-3, -2)
+        lap = rest[-1] + 2 * (s @ t)
+        return a._new(torch.cat([(f[0] @ g[0]).unsqueeze(0), rest[:-1], lap.unsqueeze(0)]))
+    jet, constant = (a, b) if isinstance(a, Jet) else (b, a)
+    if constant.ndim > jet.ndim:
+        raise ValueError(f"constant of shape {tuple(constant.shape)} has more axes than {jet}")
+    if jet.ndim < (2 if jet is a else 3):
+        raise NotImplementedError(f"the matrix product sums over the first axis of {jet}, over points")
+    return jet._new(jet.data @ constant if jet is a else constant @ jet.data)
+
+
+def _bmm(a, b) -> Jet:
+    if a.ndim != 3 or b.ndim != 3 or a.shape[0] != b.shape[0]:
+        raise ValueError("torch.bmm needs two batches of matrices with the same number of points")
+    return _matmul(a, b)
+
+
+def _einsum(equation: str, *operands) -> Jet:
+    """Up to two jets, whose first axis must be the first one of the result as well."""
+    inputs, arrow, output = equation.replace(" ", "").partition("->")
+    terms = inputs.split(",")
+    if len(terms) != len(operands):
+        raise ValueError(f"einsum equation {equation!r} does not fit {len(operands)} operands")
+    free = iter(c for c in string.ascii_letters if c not in equation)
+    # Letters for the axes behind an ellipsis, which are aligned at the last one.
+    hidden = [
+        x.ndim - len(t.replace("...", "")) if "..." in t else 0 for t, x in zip(terms, operands, strict=True)
+    ]
+    rest = "".join(next(free) for _ in range(max(0, *hidden)))
+    if not arrow:
+        letters = sorted(set(inputs) - set(",."))
+        output = "..." * ("..." in inputs) + "".join(c for c in letters if inputs.count(c) == 1)
+    terms = [t.replace("...", rest[len(rest) - k :]) for t, k in zip(terms, hidden, strict=True)]
+    output = output.replace("...", rest)
+
+    jets = [i for i, x in enumerate(operands) if isinstance(x, Jet)]
+    points = {terms[i][:1] for i in jets}
+    if len(jets) > 2:
+        raise NotImplementedError("torch.einsum takes at most two jets; multiply the others in a second step")
+    if points != {output[:1]} or any(terms[i].count(output[0]) > 1 for i in jets):
+        raise NotImplementedError(
+            f"einsum {equation!r} must keep the first axis of a Jet, over points, first"
+        )
+    channel = next(free)
+
+    def contract(values: dict[int, Tensor], along: Sequence[int], keep: str = channel) -> Tensor:
+        """The product with ``values`` for the jets; those in ``along`` have an axis over channels."""
+        eq = ",".join(channel + t if i in along else t for i, t in enumerate(terms))
+        return torch.einsum(f"{eq}->{keep}{output}", *(values.get(i, x) for i, x in enumerate(operands)))
+
+    jet = operands[jets[0]]
+    if len(jets) == 1:
+        return jet._new(contract({jets[0]: jet.data}, jets))
+    i, j = jets
+    f, g, metric = operands[i].data, operands[j].data, jet.metric
+    value = contract({i: f[0], j: g[0]}, (), "")
+    rest = contract({i: f[1:], j: g[0]}, (i,)) + contract({i: f[0], j: g[1:]}, (j,))
+    s, t = metric._select(f[1:-1]), metric._apply(metric._select(g[1:-1]))
+    lap = rest[-1] + 2 * contract({i: s, j: t}, jets, "")
+    return jet._new(torch.cat([value.unsqueeze(0), rest[:-1], lap.unsqueeze(0)]))
+
+
+def _attention(
+    query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
+) -> Jet:
+    if dropout_p != 0:
+        raise NotImplementedError("attention with dropout is random; use dropout_p=0")
+    if enable_gqa:
+        raise NotImplementedError("grouped-query attention has no forward-Laplacian rule")
+    if attn_mask is not None and is_causal:
+        raise ValueError("pass either attn_mask or is_causal=True, not both")
+    scale = 1 / math.sqrt(query.shape[-1]) if scale is None else scale
+    scores = (query @ key.transpose(-1, -2)) * scale
+    if is_causal:
+        attn_mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
+    if attn_mask is not None:
+        if not isinstance(attn_mask, Jet) and attn_mask.dtype == torch.bool:
+            zero = torch.zeros(attn_mask.shape, dtype=scores.dtype, device=scores.device)
+            attn_mask = zero.masked_fill(~attn_mask, -math.inf)
+        scores = scores + attn_mask
+    # As in PyTorch, a token that may not attend to any other gets zeros.
+    weights = _softmax(scores, -1) if isinstance(scores, Jet) else _safe_softmax(scores, (-1,))[0]
+    return weights @ value
+
+
 def _mul(a, b):
     return a * b if isinstance(a, Jet) else b * a
 
@@ -460,13 +984,16 @@ def _div(a, b):
     return a / b if isinstance(a, Jet) else b.__rtruediv__(a)
 
 
+def _method(name: str) -> Callable:
+    return lambda jet, *args, **kwargs: getattr(jet, name)(*args, **kwargs)
+
+
 _T = torch.Tensor
 _RULES: dict[Callable, Callable] = {
     F.linear: _linear,
     torch.cat: _cat,
     torch.concat: _cat,
     torch.stack: _stack,
-    torch.reshape: lambda j, shape: j.reshape(shape),
     torch.sum: lambda j, dim=None, keepdim=False: j.sum(dim, keepdim),
     torch.view_as_complex: lambda j: j._new(torch.view_as_complex(j.data)),
     torch.neg: lambda j: -j,
@@ -485,7 +1012,75 @@ _RULES: dict[Callable, Callable] = {
     torch.log: _elementwise(_log),
     torch.sqrt: _elementwise(_sqrt),
     F.softplus: _softplus_rule,
+    F.mish: _elementwise(_mish),
+    torch.erf: _elementwise(_erf),
+    torch.special.erf: _elementwise(_erf),
+    torch.erfc: _elementwise(_erfc),
+    torch.special.erfc: _elementwise(_erfc),
+    torch.atan: _elementwise(_atan),
+    torch.arctan: _elementwise(_atan),
+    torch.sinh: _elementwise(_sinh),
+    torch.cosh: _elementwise(_cosh),
+    torch.asinh: _elementwise(_asinh),
+    torch.arcsinh: _elementwise(_asinh),
+    torch.log1p: _elementwise(_log1p),
+    torch.special.log1p: _elementwise(_log1p),
+    torch.expm1: _elementwise(_expm1),
+    torch.special.expm1: _elementwise(_expm1),
+    torch.rsqrt: _elementwise(_rsqrt),
+    F.pad: _pad,
+    F.conv1d: _conv(F.conv1d, 1),
+    F.conv2d: _conv(F.conv2d, 2),
+    F.conv3d: _conv(F.conv3d, 3),
+    F.avg_pool1d: _pool(F.avg_pool1d, 1),
+    F.avg_pool2d: _pool(F.avg_pool2d, 2),
+    F.avg_pool3d: _pool(F.avg_pool3d, 3),
+    F.adaptive_avg_pool1d: _pool(F.adaptive_avg_pool1d, 1),
+    F.adaptive_avg_pool2d: _pool(F.adaptive_avg_pool2d, 2),
+    F.adaptive_avg_pool3d: _pool(F.adaptive_avg_pool3d, 3),
+    F.layer_norm: _layer_norm,
+    F.batch_norm: _batch_norm,
+    torch.logsumexp: _logsumexp,
+    torch.special.logsumexp: _logsumexp,
+    torch.softmax: _softmax,
+    torch.special.softmax: _softmax,
+    F.softmax: lambda j, dim=None, _stacklevel=3, dtype=None: _softmax(j, dim, dtype),
+    torch.log_softmax: _log_softmax,
+    torch.special.log_softmax: _log_softmax,
+    F.log_softmax: lambda j, dim=None, _stacklevel=3, dtype=None: _log_softmax(j, dim, dtype),
+    torch.matmul: _matmul,
+    _T.matmul: _matmul,
+    _T.__matmul__: _matmul,
+    _T.__rmatmul__: lambda a, b: _matmul(b, a),
+    torch.bmm: _bmm,
+    _T.bmm: _bmm,
+    torch.einsum: _einsum,
+    F.scaled_dot_product_attention: _attention,
 }
+if hasattr(F, "rms_norm"):  # torch >= 2.4
+    _RULES[F.rms_norm] = _rms_norm
+for _name in (
+    "mean",
+    "reshape",
+    "view",
+    "flatten",
+    "unflatten",
+    "unsqueeze",
+    "squeeze",
+    "transpose",
+    "permute",
+    "movedim",
+    "split",
+    "chunk",
+    "unbind",
+    "roll",
+    "index_select",
+    "contiguous",
+    "clone",
+):
+    for _owner in (torch, _T):
+        if hasattr(_owner, _name):
+            _RULES[getattr(_owner, _name)] = _method(_name)
 for _names, _rule in (
     (("mul", "__mul__", "__rmul__", "multiply"), _mul),
     (("add", "__add__", "__radd__"), _add),
@@ -536,13 +1131,32 @@ def forward_laplacian(
         grad: return the gradient in all ``d`` coordinates. With ``grad=False`` only
             the directions needed for the Laplacian are propagated.
         complex_output: read output channel pairs as ``u + i v``.
+
+    If ``model`` is an ``nn.Sequential`` whose first layer is an ``nn.Linear`` with fewer outputs
+    than there are coordinates, large batches propagate one direction per output instead. The
+    results are the same. Parameter gradients of a loss that contains ``grad`` then need first
+    weights of full rank and are ``nan`` otherwise; those of the value and Laplacian do not. Pass
+    ``lambda x: model(x)`` to avoid this.
     """
     if x.ndim < 2 or not x.is_floating_point():
         raise ValueError(f"x must be a real tensor of shape (N, ..., d), got {tuple(x.shape)} {x.dtype}")
     index = _normalize_dims(dims, x.shape[-1])
     keep = range(x.shape[-1]) if grad else index
     active = None if len(keep) == len(index) else _as_index(index)
-    return _propagate(model, x, _basis(x, keep), None, _Metric(active), grad, complex_output)
+    if (first := _first_layer(model, nn.Linear)) and x.ndim == 2 and (not grad or active is None):
+        # The gradient lies in the row space of the first weight matrix. If that matrix is wide,
+        # derivatives along an orthonormal basis of this space, the columns of Q, are enough.
+        W = _columns(first.weight, keep)
+        H, k = W.shape
+        saving = x.shape[0] * (k - H) * H
+        wide = H < k and saving >= QR_MIN_SAVING.get(x.device.type, 2**22)
+        if wide and W.dtype in (torch.float32, torch.float64):
+            z = F.linear(x, first.weight, first.bias)
+            Q, R = _QR.apply(W)
+            out = _run(model, _jet(z, R.unsqueeze(1)), _Metric(), complex_output, skip=1)
+            g = out.tangents.movedim(0, -1) @ Q.mT.to(out.dtype) if grad else None
+            return Derivatives(out.value, g, out.lap)
+    return _propagate(model, x, keep, _Metric(active), grad, complex_output)
 
 
 def forward_operator(
@@ -579,22 +1193,18 @@ def forward_operator(
     coeff = A if sigma is None else sigma
     coeff = coeff.to(x)
 
-    lap_seed = None
     if drift is not None:
         if drift.shape not in ((k,), (n, k)):
             raise ValueError(f"drift must have shape ({k},) or ({n}, {k}), got {tuple(drift.shape)}")
-        lap_seed = x.new_zeros(n, d).index_copy(1, _long(index, x), drift.to(x).expand(n, k))
+        drift = index, drift.to(x)
 
     if sigma is not None:
         if coeff.ndim not in (2, 3) or coeff.shape[-2] != k or (coeff.ndim == 3 and coeff.shape[0] != n):
             raise ValueError(f"sigma must have shape ({k}, r) or ({n}, {k}, r)")
         if not grad:
-            r = coeff.shape[-1]
-            tangents = x.new_zeros(r, n, d).index_copy(
-                2, _long(index, x), coeff.movedim(-1, 0).reshape(r, -1, k).expand(r, n, k)
-            )
-            metric = _Metric(weights=x.new_full((r,), 0.5))
-            return _propagate(model, x, tangents, lap_seed, metric, False, complex_output)
+            # With the factor 1/2 inside the directions the form Q is a plain sum of squares.
+            along = (coeff * math.sqrt(0.5)).movedim(-1, 0).reshape(coeff.shape[-1], -1, k)
+            return _propagate(model, x, index, _Metric(), False, complex_output, along, drift)
         coeff = coeff @ coeff.mT
 
     if coeff.shape in ((k, k), (n, k, k)):
@@ -607,17 +1217,86 @@ def forward_operator(
         raise ValueError(f"A has shape {tuple(coeff.shape)}; expected k={k} or k x k, optionally per point")
     keep = range(d) if grad else index
     active = None if len(keep) == k and list(keep) == index else _as_index(index)
-    return _propagate(model, x, _basis(x, keep), lap_seed, _Metric(active, **form), grad, complex_output)
+    return _propagate(model, x, keep, _Metric(active, **form), grad, complex_output, drift=drift)
 
 
-def _propagate(model, x, tangents, lap_seed, metric, grad, complex_output) -> Derivatives:
-    lap_seed = torch.zeros_like(x) if lap_seed is None else lap_seed
-    out = model(Jet(torch.cat([x.unsqueeze(0), tangents, lap_seed.unsqueeze(0)]), metric))
+def _propagate(model, x, keep, metric, grad, complex_output, along=None, drift=None) -> Derivatives:
+    """Run ``model`` on the jet of ``x``.
+
+    Args:
+        keep: coordinates to differentiate in.
+        along: directions ``(r, 1 or N, len(keep))`` in these coordinates; default the axes.
+        drift: coordinates and components of a first-order term.
+    """
+    skip = 1
+    if first := _first_layer(model, nn.Linear):
+        z = F.linear(x, first.weight, first.bias)
+        jet = _jet(z, *_seed(x, first.weight, keep, along, drift))
+    elif drift is None and metric.plain and (first := _first_layer(model, FourierFeatures)):
+        phase = F.linear(x, first.B)
+        c, s = torch.cos(phase), torch.sin(phase)
+        t, _ = _seed(x, first.B, keep, along, None)
+        square = metric.square(t)
+        jet = _jet(
+            torch.cat([c, s], -1), torch.cat([-s * t, c * t], -1), torch.cat([-c * square, -s * square], -1)
+        )
+    else:
+        skip = 0
+        jet = _jet(x, *_seed(x, None, keep, along, drift))
+    out = _run(model, jet, metric, complex_output, skip)
+    return Derivatives(out.value, out.tangents.movedim(0, -1) if grad else None, out.lap)
+
+
+def _seed(x: Tensor, W: Tensor | None, keep, along, drift) -> tuple[Tensor, Tensor | None]:
+    """Directional derivatives and ``L`` of ``W x``, or of ``x``, up to broadcasting over points."""
+
+    def push(v: Tensor, index) -> Tensor:
+        """Image of vectors with components ``v`` along the coordinates ``index``."""
+        if W is not None:
+            return F.linear(v, _columns(W, index))
+        d = x.shape[-1]
+        if index == list(range(d)):
+            return v
+        return x.new_zeros(*v.shape[:-1], d).index_copy(-1, _long(index, x), v)
+
+    keep = list(keep)
+    if along is None:
+        basis = torch.eye(x.shape[-1], dtype=x.dtype, device=x.device) if W is None else W
+        tangents = _columns(basis, keep).mT.reshape(-1, *(1,) * (x.ndim - 1), basis.shape[0])
+    else:
+        tangents = push(along, keep)
+    return tangents, None if drift is None else push(drift[1], drift[0])
+
+
+def _jet(value: Tensor, tangents: Tensor, lap: Tensor | None = None) -> Tensor:
+    lap = torch.zeros_like(value) if lap is None else lap.expand_as(value)
+    return torch.cat([value.unsqueeze(0), tangents.expand(-1, *value.shape), lap.unsqueeze(0)])
+
+
+def _first_layer(model, kind: type):
+    """The first layer of a plain ``nn.Sequential`` if it is exactly a ``kind``.
+
+    Its jet can then be written down instead of propagated. Hooks, such as those of
+    ``LinearTape``, have to see the layer being called.
+    """
+    if type(model) is not nn.Sequential or len(model) == 0 or _has_hooks(model):
+        return None
+    first = next(iter(model))
+    return first if type(first) is kind and not _has_hooks(first) else None
+
+
+def _has_hooks(m: nn.Module) -> bool:
+    return bool(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks)
+
+
+def _run(model, data: Tensor, metric: _Metric, complex_output: bool, skip: int) -> Jet:
+    """Apply ``model``, without its first ``skip`` layers, to a jet."""
+    out = Jet(data, metric)
+    for layer in list(model)[skip:] if skip else [model]:
+        out = layer(out)
     if not isinstance(out, Jet):
         raise TypeError(f"model must return a Jet when called on one, got {type(out).__name__}")
-    if complex_output:
-        out = as_complex(out)
-    return Derivatives(out.value, out.tangents.movedim(0, -1) if grad else None, out.lap)
+    return as_complex(out) if complex_output else out
 
 
 def _check_points(x: Tensor) -> None:
@@ -625,12 +1304,9 @@ def _check_points(x: Tensor) -> None:
         raise ValueError(f"x must be a real tensor of shape (N, d), got {tuple(x.shape)} {x.dtype}")
 
 
-def _basis(x: Tensor, keep) -> Tensor:
-    d = x.shape[-1]
-    eye = torch.eye(d, dtype=x.dtype, device=x.device)
-    if list(keep) != list(range(d)):
-        eye = eye.index_select(0, _long(list(keep), x))
-    return eye.reshape(-1, *(1,) * (x.ndim - 1), d).expand(-1, *x.shape)
+def _columns(W: Tensor, index) -> Tensor:
+    index = list(index)
+    return W if index == list(range(W.shape[1])) else W.index_select(1, _long(index, W))
 
 
 def _normalize_dims(dims, d: int) -> list[int]:
