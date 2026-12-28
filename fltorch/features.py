@@ -131,8 +131,9 @@ class _Constants(nn.Module):
         if raw.is_complex():
             raise ValueError(f"{type(self).__name__} expects real values for {name}, got {raw.dtype}")
         exact = torch.as_tensor(value, dtype=torch.float64).detach()
-        self._exact[name] = exact.cpu()
-        self.register_buffer(name, exact.to(torch.get_default_dtype()))
+        # Copies: load_state_dict writes into the buffer, and the caller may write into the value.
+        self._exact[name] = exact.cpu().clone()
+        self.register_buffer(name, exact.to(torch.get_default_dtype(), copy=True))
 
     def _apply(self, fn, *args, **kwargs):
         # A buffer that was overwritten, for example by load_state_dict, is left alone.
@@ -143,7 +144,7 @@ class _Constants(nn.Module):
         ]
         super()._apply(fn, *args, **kwargs)
         for name, exact in ours:
-            self._buffers[name] = exact.to(self._buffers[name])
+            self._buffers[name] = exact.to(self._buffers[name], copy=True)
         return self
 
 
@@ -157,6 +158,8 @@ class FourierTimeEmbedding(_Constants):
 
     def __init__(self, d: int, period: float, harmonics: int, time_dim: int = -1, keep_time=False):
         super().__init__()
+        if not -d <= time_dim < d:
+            raise IndexError(f"time_dim {time_dim} out of range for d={d}")
         t = time_dim % d
         self.time = slice(t, t + 1)
         self.passthrough = [i for i in range(d) if keep_time or i != t]
@@ -209,7 +212,8 @@ class BoundaryLayerFeatures(_Constants):
     """Append ``exp(-(x - lower) / eps)`` and ``exp(-(upper - x) / eps)`` to ``x``.
 
     Gives the network the length scale ``eps`` of a boundary layer at each face, so it
-    does not have to build the steep profile from smooth activations.
+    does not have to build the steep profile from smooth activations. A scalar bound holds for
+    every coordinate; ``out_features`` is then ``None``, since their number is not known.
     """
 
     def __init__(self, lower, upper, eps: float):
@@ -219,7 +223,8 @@ class BoundaryLayerFeatures(_Constants):
         self._constant("lower", lower)
         self._constant("upper", upper)
         self.eps = eps
-        self.out_features = 3 * self.lower.numel()
+        scalar = self.lower.ndim == 0 or self.upper.ndim == 0
+        self.out_features = None if scalar else 3 * max(self.lower.numel(), self.upper.numel())
 
     def forward(self, x):
         left = torch.exp((x - self.lower) * (-1 / self.eps))
@@ -249,7 +254,7 @@ class BoxEnvelope(_Constants):
         out = self.net(x)
         for j, i in enumerate(self.dims):
             a, b = self.lower[j], self.upper[j]
-            xi = x[..., i : i + 1]
+            xi = x[..., i].unsqueeze(-1)
             out = out * ((xi - a) * (b - xi) * (4 / (b - a) ** 2))
         return out
 
@@ -293,7 +298,9 @@ class AffineModel(_Constants):
 
         model = cls(net, *stats(x), *stats(y))
         for name, exact in model._exact.items():  # the network is left as it is
-            model._buffers[name] = exact.to(x if name.startswith("x") else y)
+            target = x if name.startswith("x") else y
+            dtype = target.dtype if target.is_floating_point() else torch.get_default_dtype()
+            model._buffers[name] = exact.to(device=target.device, dtype=dtype, copy=True)
         return model
 
     def normalized(self, x):

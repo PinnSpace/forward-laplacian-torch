@@ -517,11 +517,16 @@ class _MixedSolver:
     def _solve(self, matvec, b: Tensor, damping: float) -> Tensor | None:
         operator = self._operator(matvec)
         if self.tolerance > 0:
-            M = self.memo("any", damping, lambda: self._level1(damping) or self._level2(damping))
-            if M is None:
-                return None
-            z, _, _ = self._cg(operator, M, b, M(b), damping, self.MAX_INEXACT, None, self.tolerance, 2)
-            return z if _is_finite(z) else None
+            for level in (self._level1, self._level2):
+                M = self.memo(level.__name__, damping, lambda level=level: level(damping))
+                if M is None:
+                    continue
+                z, _, converged = self._cg(
+                    operator, M, b, M(b), damping, self.MAX_INEXACT, None, self.tolerance, 2
+                )
+                if converged and _is_finite(z):
+                    return z
+            return None
         z, res = torch.zeros_like(b), b
         accuracy = self._accuracy(damping)
         # Rounding of the float64 residuals changes z by up to this much, however often it is refined.
@@ -765,21 +770,29 @@ class _StreamedFactor:
     @staticmethod
     def add_kernels(K: Tensor, calls: Iterable[_Call], scale: Tensor | None = None) -> None:
         """Add the part of ``diag(scale) F^T F diag(scale)`` that belongs to :meth:`kernel_calls`."""
+
+        def gram(rows: Tensor) -> tuple[Tensor, Tensor]:
+            """Of ``rows`` over their largest entry, whose square may overflow, and that entry."""
+            top = rows.abs().max()
+            return _add_gram_direct(torch.zeros_like(K), rows.div_(torch.where(top > 0, top, 1.0)).mT), top
+
         for call in calls:
             n, _, inputs = call.x.shape
             a = K.new_zeros(len(K), call.parts[0][1].shape[3])
-            x = K.new_zeros(len(K), inputs)
+            x = None if call.weight is None else K.new_zeros(len(K), inputs)
             for start, delta in call.parts:
                 k = delta.shape[1]
                 rows = slice(start, start + n * k)
                 delta = delta.view(n * k, -1)
                 a[rows] = (delta if scale is None else delta * scale[rows, None]).to(K.dtype)
-                x[rows] = call.x.expand(n, k, inputs).reshape(n * k, inputs).to(K.dtype)
-            kernel = _add_gram_direct(torch.zeros_like(K), a.mT)
+                if x is not None:
+                    x[rows] = call.x.expand(n, k, inputs).reshape(n * k, inputs).to(K.dtype)
+            kernel, top = gram(a)
             if call.bias is not None:
-                K += kernel
-            if call.weight is not None:
-                K += kernel.mul_(_add_gram_direct(torch.zeros_like(K), x.mT))
+                K += kernel * top**2
+            if x is not None:
+                inner, top_x = gram(x)
+                K += kernel.mul_(inner).mul_((top * top_x) ** 2)
 
     def single(self, gscale: float) -> Callable[[Tensor], Tensor]:
         """``F^T F z`` with the factors rounded to ``float32``, for rows of norm up to ``gscale``."""
@@ -1284,24 +1297,28 @@ class StepInfo(NamedTuple):
     trials: int
 
 
+def _add_squares(total: dict[Any, Tensor], squares: dict[Any, Tensor]) -> None:
+    for k, square in squares.items():
+        total[k] = total[k] + square if k in total else square
+
+
 class _NormalSums:
-    """``J^T J``, ``J^T r`` and the objective, added up over chunks."""
+    """``J^T J``, ``J^T r`` and the squares of every residual block, added up over chunks."""
 
     def __init__(self, P: int, dtype: torch.dtype, device: torch.device | None):
         self.P, self.dtype, self.device = P, dtype, device
         self.G: _GramSum | None = None if device is None else _GramSum(P, dtype, device)
         self.g: Tensor | None = None if device is None else torch.zeros(P, dtype=dtype, device=device)
-        self.loss: Tensor | None = None if self.g is None else self.g.new_zeros(())
+        self.squares: dict[Any, Tensor] = {}
 
-    def add(self, r: Tensor, J: Tensor, loss: Tensor | None) -> None:
+    def add(self, r: Tensor, J: Tensor, squares: dict[Any, Tensor]) -> None:
         if self.G is None:
             self.device = r.device
             self.G = _GramSum(self.P, self.dtype, r.device)
             self.g = torch.zeros(self.P, dtype=self.dtype, device=r.device)
-            self.loss = self.g.new_zeros(())
         self.G.add(J)
         self.g += J.mT @ r
-        self.loss += torch.dot(r, r) if loss is None else loss
+        _add_squares(self.squares, squares)
 
 
 class _KeptChunks:
@@ -1309,22 +1326,21 @@ class _KeptChunks:
 
     def __init__(self, dtype: torch.dtype, device: torch.device | None):
         self.dtype, self.device, self.r = dtype, device, []
-        self.loss: Tensor | None = None
+        self.squares: dict[Any, Tensor] = {}
         self.parts: list | None = []
         self.num_bytes, self.limit = 0, CHUNK_BYTES
         if device is not None and device.type == "cuda":
             self.limit = min(CHUNK_BYTES, torch.cuda.get_device_properties(device).total_memory // 4)
 
-    def add(self, r: Tensor, J: Tensor | CotangentCache, loss: Tensor | None) -> None:
-        if self.loss is None:
+    def add(self, r: Tensor, J: Tensor | CotangentCache, squares: dict[Any, Tensor]) -> None:
+        if not self.r:
             self.device = r.device
-            self.loss = torch.zeros((), dtype=self.dtype, device=r.device)
             self.limit = CHUNK_BYTES
             if r.device.type == "cuda":
                 self.limit = min(CHUNK_BYTES, torch.cuda.get_device_properties(r.device).total_memory // 4)
         r = r.to(self.dtype)
         self.r.append(r)
-        self.loss += torch.dot(r, r) if loss is None else loss
+        _add_squares(self.squares, squares)
         if self.parts is not None:
             self.num_bytes += J.numel() * J.element_size() if isinstance(J, Tensor) else J.num_bytes
             self.parts = [*self.parts, J] if self.num_bytes <= self.limit else None
@@ -1492,6 +1508,7 @@ class LevenbergMarquardt:
         self._growth = 2.0
         self._diag: Tensor | None = None
         self._verified = False
+        self._need_grad_eval = False  # whether the residuals differentiate internally
         self._counts: dict[Any, int] = {}  # points per block in the last chunked evaluation
 
     # -- residuals and Jacobian ----------------------------------------------
@@ -1519,7 +1536,14 @@ class LevenbergMarquardt:
         if self.loss == "l2":
             return None
         weight = _LOSSES[self.loss][1]
-        return [weight(_modulus_squared(b.detach()), self.loss_scale).sqrt() for b in blocks]
+        return [
+            weight(_modulus_squared(self._promoted(b)), self.loss_scale).sqrt().to(b.real.dtype)
+            for b in blocks
+        ]
+
+    def _promoted(self, b: Tensor) -> Tensor:
+        """Residuals in the precision of the solver, where the squares of large ones do not overflow."""
+        return b.detach().to(self.solve_dtype.to_complex() if b.is_complex() else self.solve_dtype)
 
     def _robust(self, blocks: Sequence[Tensor], counts: Sequence[int]) -> Tensor | None:
         """The objective from raw residuals, each block divided by its count; ``None`` for ``"l2"``."""
@@ -1527,8 +1551,7 @@ class LevenbergMarquardt:
             return None
         rho, terms = _LOSSES[self.loss][0], []
         for b, n in zip(blocks, counts, strict=True):
-            b = b.detach().to(self.solve_dtype.to_complex() if b.is_complex() else self.solve_dtype)
-            terms.append(rho(_modulus_squared(b), self.loss_scale).sum() / n)
+            terms.append(rho(_modulus_squared(self._promoted(b)), self.loss_scale).sum() / n)
         return torch.stack(terms).sum()
 
     def linearize(self, residuals: Callable[[], Any]) -> tuple[Tensor, Tensor]:
@@ -1590,14 +1613,31 @@ class LevenbergMarquardt:
                 "some residual row depends on more than its own point"
             )
 
+    def _evaluate(self, compute: Callable[[], Any]) -> Any:
+        """``compute()`` without a graph, unless the residuals differentiate internally and need one."""
+        needed = self.jacobian == "autograd" or self._need_grad_eval
+        try:
+            with torch.set_grad_enabled(needed):
+                return compute()
+        except RuntimeError as err:
+            if needed or "does not require grad" not in str(err):
+                raise
+        self._need_grad_eval = True
+        with torch.enable_grad():
+            return compute()
+
     def _objective(self, residuals: Callable[[], Any]) -> float:
-        # Residuals that differentiate internally need a graph even at trial points.
-        with torch.set_grad_enabled(self.jacobian == "autograd"):
+        return self._objective_tensor(residuals).item()
+
+    def _objective_tensor(self, residuals: Callable[[], Any]) -> Tensor:
+        def compute() -> Tensor:
             blocks = self._blocks(residuals())
             r = stack_residuals(self._normalize(blocks))
-        if self.loss != "l2":
-            return self._robust(blocks, [b.shape[0] for b in blocks]).item()
-        return r.detach().to(self.solve_dtype).square().sum().item()
+            if self.loss != "l2":
+                return self._robust(blocks, [b.shape[0] for b in blocks])
+            return r.detach().to(self.solve_dtype).square().sum()
+
+        return self._evaluate(compute)
 
     # -- the same, accumulated over chunks of points --------------------------
     def _chunk(self, out) -> dict[Any, Tensor]:
@@ -1608,22 +1648,38 @@ class LevenbergMarquardt:
             raise ValueError("each residual block needs a leading axis over points")
         return {k: b for k, b in blocks.items() if b.shape[0] > 0}
 
-    def _objective_chunked(self, chunks: Callable[[], Iterable[Any]]) -> float:
-        sums: dict[Any, Tensor] = {}
-        counts: dict[Any, int] = {}
-        with torch.set_grad_enabled(self.jacobian == "autograd"):
+    def _squares(self, blocks: dict[Any, Tensor]) -> dict[Any, Tensor]:
+        """What the points of every block of a chunk add to the objective, before the mean is taken."""
+        if self.loss != "l2":
+            return {k: self._robust([b], [1]) for k, b in blocks.items()}
+        return {
+            k: stack_residuals([b]).detach().to(self.solve_dtype).square().sum() for k, b in blocks.items()
+        }
+
+    def _mean(self, squares: dict[Any, Tensor]) -> Tensor:
+        """The objective from sums over all points.
+
+        The same operations at the start of a step and at a trial, so that no rounding error looks
+        like a decrease.
+        """
+        return sum(squares[k] / self._counts[k] for k in squares)
+
+    def _objective_chunked(self, chunks: Callable[[], Iterable[Any]]) -> Tensor:
+        def compute() -> tuple[dict[Any, Tensor], dict[Any, int]]:
+            sums: dict[Any, Tensor] = {}
+            counts: dict[Any, int] = {}
             for out in chunks():
-                for k, b in self._chunk(out).items():
-                    if self.loss == "l2":
-                        square = stack_residuals([b]).detach().to(self.solve_dtype).square().sum()
-                    else:
-                        square = self._robust([b], [1])
-                    sums[k] = sums[k] + square if k in sums else square
+                blocks = self._chunk(out)
+                _add_squares(sums, self._squares(blocks))
+                for k, b in blocks.items():
                     counts[k] = counts.get(k, 0) + b.shape[0]
+            return sums, counts
+
+        sums, counts = self._evaluate(compute)
         if not counts:
             raise ValueError("the residual chunks contain no points")
         self._counts = counts
-        return sum(sums[k] / counts[k] for k in sums).item()
+        return self._mean(sums)
 
     def _accumulate(self, chunks: Callable[[], Iterable[Any]], new: Callable[[], Any], factors=False):
         """``new()`` with the residuals and Jacobians of all chunks added to it, one at a time."""
@@ -1639,13 +1695,12 @@ class LevenbergMarquardt:
         raise ValueError("the number of residual points differs between calls of the closure")
 
     def _visit(self, expected: dict[Any, int], chunks, visit: Callable, factors: bool = False) -> bool:
-        """Call ``visit(r, J, loss)`` for every chunk; False if the block sizes are not as expected.
-
-        ``loss`` is ``None`` where it equals ``|r|^2``.
-        """
+        """Call ``visit(r, J, squares)`` for every chunk; False if the block sizes are not as expected."""
         left = dict(expected)
         with torch.enable_grad(), LinearTape(self.model, self.params) as tape:
-            for out in chunks():
+            stream = chunks()
+            evaluated = bool(tape._records)  # a list, whose chunks share the records
+            for out in stream:
                 blocks = self._chunk(out)
                 del out
                 for k in blocks:
@@ -1654,7 +1709,7 @@ class LevenbergMarquardt:
                         return False
                 if blocks:
                     raw, counts = list(blocks.values()), [expected[k] for k in blocks]
-                    loss = self._robust(raw, counts)
+                    squares = self._squares(blocks)
                     if (roots := self._weigh(raw)) is not None:
                         raw = [b * w for b, w in zip(raw, roots, strict=True)]
                     scaled = [b / n**0.5 for b, n in zip(raw, counts, strict=True)]
@@ -1662,12 +1717,14 @@ class LevenbergMarquardt:
                     if isinstance(J, CotangentCache):
                         self._label(J, scaled, blocks)
                     del scaled, raw, blocks  # and the graph: the Gram matrix needs some memory too
-                    tape.clear()
+                    if not evaluated:
+                        tape.clear()
                     if not factors:
                         r, J = r.to(self.solve_dtype), J.to(self.solve_dtype)
                     with torch.no_grad():
-                        visit(r, J, loss)
+                        visit(r, J, squares)
                     del r, J  # free this chunk before the next one is evaluated
+            tape.clear()
         self._verified = True  # every chunk was checked
         return not any(left.values())
 
@@ -1707,6 +1764,13 @@ class LevenbergMarquardt:
         steps = [None] * len(base) if step is None else self._split(step)
         for p, p0, d in zip(self.params, base, steps, strict=True):
             p.copy_(p0 if d is None else p0 + d.to(p))
+
+    @torch.no_grad()
+    def _param_sum(self, like: Tensor) -> Tensor:
+        """A number that is finite only if all parameters are, with the device and dtype of ``like``."""
+        if self._uniform_params:
+            return torch.stack(torch._foreach_norm(self.params, 1)).sum().to(like)
+        return sum(p.sum().to(like) for p in self.params)
 
     def _scale(self, diag: Tensor) -> Tensor:
         """Marquardt's ``D`` from the current ``diag(J^T J)``."""
@@ -1800,7 +1864,7 @@ class LevenbergMarquardt:
                 del blocks
             self._verified = True
             r = r.to(self.solve_dtype)
-            loss = torch.dot(r, r) if objective is None else objective
+            loss = r.square().sum() if objective is None else objective  # as in _objective_tensor
             if cg:
                 system, loss = self._krylov(TapeOperator([J], self.solve_dtype), r, loss, self._stored)
                 info = self._finish(system, loss, residuals, r, roots)
@@ -1831,7 +1895,7 @@ class LevenbergMarquardt:
         if self.geodesic:
             system.reuse_factors()
             correct = self._geodesic(system, residuals, r, roots)
-        return self._search(system, loss, lambda: self._objective(residuals), correct)
+        return self._search(system, loss, lambda: self._objective_tensor(residuals), correct)
 
     def _step_streamed(
         self, residuals: Callable[[], Any], r: Tensor, J: CotangentCache, loss: Tensor, roots
@@ -1936,8 +2000,7 @@ class LevenbergMarquardt:
         def correct(base: list[Tensor], v: Tensor, predicted: float) -> tuple[Tensor, float]:
             h = self.geodesic_h
             self._write(base, h * v)
-            with torch.set_grad_enabled(self.jacobian == "autograd"):
-                moved = stack_residuals(self._normalize(self._blocks(residuals()), roots))
+            moved = self._evaluate(lambda: stack_residuals(self._normalize(self._blocks(residuals()), roots)))
             second = (2 / h**2) * (moved.detach().to(r) - r - h * system.jvp(v))
             if not _is_finite(second):
                 return v, predicted
@@ -1947,8 +2010,11 @@ class LevenbergMarquardt:
             a = 0.5 * a
             u = system.jvp(v + a)
             decrease = -torch.dot(2 * r + u, u)
-            size, limit, better = _to_host(2 * norm(a), self.geodesic_alpha * norm(v), decrease)
-            if size <= limit and math.isfinite(better) and better > 0:  # False for nan
+            size, limit, length, better = _to_host(
+                2 * norm(a), self.geodesic_alpha * norm(v), norm(v + a), decrease
+            )
+            inside = self.trust_radius is None or length <= self.trust_radius
+            if inside and size <= limit and math.isfinite(better) and better > 0:  # False for nan
                 return v + a, better
             return v, predicted
 
@@ -1994,10 +2060,10 @@ class LevenbergMarquardt:
             if self.solver == "cg":
                 kept = self._accumulate(residual_chunks, lambda: _KeptChunks(dtype, None), factors=True)
                 J = self._chunked_operator(kept, residual_chunks)
-                system, loss = self._krylov(J, torch.cat(kept.r), kept.loss)
+                system, loss = self._krylov(J, torch.cat(kept.r), self._mean(kept.squares))
             else:
                 sums = self._accumulate(residual_chunks, lambda: _NormalSums(P, dtype, None))
-                G, g, loss = sums.G.lower(), sums.g, sums.loss
+                G, g, loss = sums.G.lower(), sums.g, self._mean(sums.squares)
                 del sums
                 diag = G.diagonal().clone()
                 if not (_is_finite(loss) and _is_finite(g) and _is_finite(diag)):
@@ -2019,7 +2085,7 @@ class LevenbergMarquardt:
 
         def source(call: Callable[[Any], None]) -> None:
             self._write(base)  # a rejected trial may have moved the parameters
-            if not self._visit(counts, chunks, lambda r, J, loss: call(J), factors=True):
+            if not self._visit(counts, chunks, lambda r, J, squares: call(J), factors=True):
                 raise ValueError("the number of residual points differs between calls of the closure")
 
         rows, device = sum(len(r) for r in kept.r), kept.device
@@ -2028,7 +2094,7 @@ class LevenbergMarquardt:
         )
 
     def _search(
-        self, system, loss: float, objective: Callable[[], float], correct: Callable | None = None
+        self, system, loss: float, objective: Callable[[], Tensor], correct: Callable | None = None
     ) -> StepInfo:
         base = self._read()
         start_damping = self.damping
@@ -2040,9 +2106,13 @@ class LevenbergMarquardt:
                 if solved is not None:
                     step, predicted = solved if correct is None else correct(base, *solved)
                     self._write(base, step)
-                    new = objective()
+                    value = objective()
+                    new, total = _to_host(value, self._param_sum(value))
                     ratio = (loss - new) / predicted if predicted > 0 else float("nan")
-                    if new < loss:  # False for nan and inf
+                    # False for nan and inf. A step may also overflow in the precision of the parameters.
+                    if new < loss and (
+                        math.isfinite(total) or all(_is_finite(p.detach()) for p in self.params)
+                    ):
                         self._relax(ratio)
                         base = None
                         return StepInfo(new, loss, True, self.damping, ratio, trials)
@@ -2071,7 +2141,10 @@ class LevenbergMarquardt:
         """
         if isinstance(damping, str) and damping != "auto":
             raise ValueError(f"damping must be a number or 'auto', got {damping!r}")
+        if damping not in (None, "auto") and not self.min_damping <= damping <= self.max_damping:
+            raise ValueError("need min_damping <= damping <= max_damping")
         self._diag, self._growth, self._verified = None, 2.0, False
+        self._need_grad_eval = False
         self._counts = {}
         self._gradient_norm = self._kfac = self._nystrom = None
         if damping is None and self._auto_damping:

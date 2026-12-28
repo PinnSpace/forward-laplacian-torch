@@ -46,9 +46,17 @@ def _as_rows(r: Tensor) -> Tensor:
     """Real ``(N, K)`` view of a residual block of shape ``(N, ...)``."""
     if r.ndim == 0:
         raise ValueError("residuals must keep a leading axis over points; got a scalar")
-    if r.is_complex():
-        r = torch.view_as_real(r)
-    return r.reshape(r.shape[0], -1)
+    if r.is_complex():  # the backward pass of view_as_real cannot take slices at an odd offset
+        r = torch.stack([r.real, r.imag], dim=-1)
+    return r.reshape(r.shape[0], r.shape[1:].numel())
+
+
+def _promoted_dtype(rows: Sequence[Tensor]) -> torch.dtype:
+    """The precision that holds all ``rows``."""
+    dtype = rows[0].dtype
+    for r in rows[1:]:
+        dtype = torch.promote_types(dtype, r.dtype)
+    return dtype
 
 
 def stack_residuals(blocks: Iterable[Tensor]) -> Tensor:
@@ -80,6 +88,8 @@ class _Record(NamedTuple):
     regular: bool
     """Whether the axis over points is not one of those that the layer itself acts on."""
     out: Tensor
+    version: int
+    """Of ``out`` after the call, to notice a later change in place."""
     is_jet: bool
     factors: list[_Factor]
 
@@ -131,7 +141,7 @@ def _norm_factors(m: nn.Module, x: Tensor | Jet, weight, bias) -> list[_Factor]:
 
 
 def _conv_factors(m: nn.Module, x: Tensor, weight, bias) -> list[_Factor]:
-    axes, channels = len(m.kernel_size), x.shape[0]
+    axes = len(m.kernel_size)
 
     def last(delta: Tensor) -> Tensor:
         return delta.movedim(3, -1)
@@ -143,7 +153,7 @@ def _conv_factors(m: nn.Module, x: Tensor, weight, bias) -> list[_Factor]:
     patches = F.pad(x.flatten(0, 1), m._reversed_padding_repeated_twice, mode=mode)
     for i, (size, stride, dilation) in enumerate(zip(m.kernel_size, m.stride, m.dilation, strict=True)):
         patches = patches.unfold(2 + i, dilation * (size - 1) + 1, stride)[..., ::dilation]
-    patches = patches.movedim(1, 1 + axes).unflatten(0, (channels, -1))
+    patches = patches.movedim(1, 1 + axes).unflatten(0, x.shape[:2])
     if m.groups == 1:
         return [_Factor(weight, bias, patches, last)]
 
@@ -180,7 +190,8 @@ class LinearTape:
     """Records inputs and outputs of every trainable layer of a known kind while active.
 
     These are ``nn.Linear``, :class:`~fltorch.RWFLinear`, ``nn.LayerNorm``, ``nn.RMSNorm`` and
-    ``nn.Conv1d`` to ``nn.Conv3d``. Usage::
+    ``nn.Conv1d`` to ``nn.Conv3d``. Parameters of theirs that a layer computes its weight from, such as
+    those of ``weight_norm``, count as parameters outside the layers. Usage::
 
         with LinearTape(model, params) as tape:
             blocks = residuals()
@@ -198,20 +209,24 @@ class LinearTape:
             self.offsets[id(p)] = total
             total += p.numel()
         self.num_params = total
-        self.layers = [
-            m
-            for m in model.modules()
-            if any(isinstance(m, kind) for kind, *_ in _LAYERS)
-            and any(id(p) in self.offsets for p in m._parameters.values())
-        ]
-        covered = {id(p) for m in self.layers for p in m._parameters.values()}
+        self.layers = [m for m in model.modules() if any(p is not None for p in self._trained(m))]
+        covered = {id(p) for m in self.layers for p in self._trained(m)}
         self.uncovered = [p for p in self.params if id(p) not in covered]
         self._handles: list = []
         self._records: list[_Record] = []
 
+    def _trained(self, m: nn.Module) -> list[nn.Parameter | None]:
+        """The parameters that the factors of ``m`` are found for, ``None`` where not trained."""
+        names = next((names for kind, names, *_ in _LAYERS if isinstance(m, kind)), ())
+        # Not getattr, which would compute a parametrized weight anew.
+        found = (m._parameters.get(name) for name in names)
+        return [p if p is not None and id(p) in self.offsets else None for p in found]
+
     def __enter__(self) -> LinearTape:
+        if self._handles:
+            raise RuntimeError("LinearTape is already active")
         self._records.clear()
-        self._handles = [m.register_forward_hook(self._hook) for m in self.layers]
+        self._handles = [m.register_forward_hook(self._hook, with_kwargs=True) for m in self.layers]
         return self
 
     def __exit__(self, *exc) -> None:
@@ -226,33 +241,35 @@ class LinearTape:
         self._records.clear()
 
     @torch.no_grad()
-    def _hook(self, module, args, out) -> None:
-        x, is_jet = args[0], isinstance(args[0], Jet)
-        data = x.data.detach() if is_jet else x.detach().unsqueeze(0)
-        names, axes, find = next(rest for kind, *rest in _LAYERS if isinstance(module, kind))
-        trained = (getattr(module, name, None) for name in names)
-        trained = [p if p is not None and id(p) in self.offsets else None for p in trained]
+    def _hook(self, module, args, kwargs, out) -> None:
+        # Within a backward pass, activation checkpointing calls the layers again.
+        if torch._C._current_autograd_node() is not None:
+            return
+        x = args[0] if args else kwargs["input" if "input" in kwargs else "x"]
+        is_jet = isinstance(x, Jet)
+        out = out.data if is_jet else out
+        if not out.requires_grad:  # called under no_grad, so that no residual can depend on it
+            return
+        # A copy of a tensor, because the closure may use its memory again. That of a jet is its own.
+        data = x.data.detach() if is_jet else x.detach().clone().unsqueeze(0)
+        axes, find = next(rest for kind, _, *rest in _LAYERS if isinstance(module, kind))
+        trained = self._trained(module)
         regular = data.ndim >= 2 + axes(module)
         factors = []
         if regular:
             factors = find(module, x._new(data) if is_jet and find is _norm_factors else data, *trained)
-        self._records.append(
-            _Record(tuple(data.shape), regular, out.data if is_jet else out, is_jet, factors)
-        )
+        self._records.append(_Record(tuple(data.shape), regular, out, out._version, is_jet, factors))
 
     def jacobian(self, blocks: Sequence[Tensor]) -> Tensor:
         """Jacobian of ``stack_residuals(blocks)``, shape ``(M, P)``."""
-        extra = self._check()
+        extra = self._check(blocks)
         rows = [_as_rows(r) for r in blocks]
-        dtype = rows[0].dtype
-        for row in rows[1:]:
-            dtype = torch.promote_types(dtype, row.dtype)
-        J = rows[0].new_empty(sum(r.numel() for r in rows), self.num_params, dtype=dtype)
+        J = rows[0].new_empty(sum(r.numel() for r in rows), self.num_params, dtype=_promoted_dtype(rows))
         start = 0
         for r in rows:
             n, k = r.shape
             part = J[start : start + n * k].view(n, k, self.num_params)
-            if not r.requires_grad:
+            if not r.requires_grad or r.numel() == 0:
                 part.zero_()
             else:
                 for j in range(0, k, MAX_BATCH):
@@ -263,7 +280,7 @@ class LinearTape:
             self._fill_extra(J, stack_residuals(blocks), self.offsets)
         return J
 
-    def _check(self) -> int:
+    def _check(self, blocks: Sequence[Tensor]) -> int:
         """Number of parameters outside the recorded layers, if the tape can handle them."""
         extra = sum(p.numel() for p in self.uncovered)
         if extra > MAX_EXTRA:
@@ -271,14 +288,16 @@ class LinearTape:
                 f"{extra} parameters outside nn.Linear and the other layers with a known Jacobian; "
                 f"at most {MAX_EXTRA} are supported"
             )
-        if not self._records:
+        if not self._records and extra == 0 and any(b.requires_grad for b in blocks):
             raise StructureError("no layer with a known Jacobian was called while the tape was active")
         return extra
 
     def factor_size(self, blocks: Sequence[Tensor]) -> int:
         """At most this many numbers are stored by the result of :meth:`cotangents`."""
-        shapes = [(b.shape[0], b[:1].numel() * (2 if b.is_complex() else 1)) for b in blocks]
-        total = 0
+        if any(b.ndim == 0 for b in blocks):
+            raise ValueError("residuals must keep a leading axis over points; got a scalar")
+        shapes = [(b.shape[0], b.shape[1:].numel() * (2 if b.is_complex() else 1)) for b in blocks]
+        total = sum(n * k for n, k in shapes) * sum(p.numel() for p in self.uncovered)
         for record in self._records:
             points = record.shape[1]
             columns = sum(k for n, k in shapes if n == points)
@@ -291,13 +310,13 @@ class LinearTape:
 
     def cotangents(self, blocks: Sequence[Tensor], dtype: torch.dtype) -> CotangentCache:
         """The Jacobian of ``stack_residuals(blocks)`` as factors in ``dtype``, free of the graph."""
-        extra = self._check()
+        extra = self._check(blocks)
         rows = [_as_rows(r) for r in blocks]
         parts: list[list[list[tuple[int, Tensor]]]] = [[[] for _ in c.factors] for c in self._records]
         start = 0
         for r in rows:
             n, k = r.shape
-            if r.requires_grad:
+            if r.requires_grad and r.numel() > 0:
                 batches = [
                     self._cotangents(r, range(j, min(j + MAX_BATCH, k))) for j in range(0, k, MAX_BATCH)
                 ]
@@ -336,7 +355,8 @@ class LinearTape:
         _check_roles(calls)
         E, columns = None, []
         if extra:
-            E, offsets = rows[0].new_zeros(start, extra), {}
+            precision = torch.promote_types(_promoted_dtype(rows), dtype)
+            E, offsets = rows[0].new_zeros(start, extra, dtype=precision), {}
             for p in self.uncovered:
                 offsets[id(p)] = len(columns)
                 columns += range(self.offsets[id(p)], self.offsets[id(p)] + p.numel())
@@ -346,7 +366,7 @@ class LinearTape:
 
     def operator(self, blocks: Sequence[Tensor], dtype: torch.dtype = torch.float64) -> TapeOperator:
         """The Jacobian as a map between vectors in ``dtype``, with factors in the precision of ``blocks``."""
-        precision = _as_rows(blocks[0][:1]).dtype
+        precision = _promoted_dtype([_as_rows(b[:1]) for b in blocks])
         return TapeOperator([self.cotangents(blocks, precision)], dtype)
 
     def _cotangents(self, r: Tensor, columns: range) -> list[Tensor | None]:
@@ -354,7 +374,11 @@ class LinearTape:
 
         One entry per recorded call, ``None`` where ``r`` does not depend on it.
         """
+        if any(record.out._version != record.version for record in self._records):
+            raise StructureError("a layer output was modified in place after the layer call")
         outputs = [record.out for record in self._records]
+        if not outputs:
+            return []
         if len(columns) > 1:
             seeds = torch.eye(r.shape[1], dtype=r.dtype, device=r.device)[columns.start : columns.stop]
             seeds = seeds.unsqueeze(1).expand(-1, *r.shape)
@@ -392,7 +416,7 @@ class LinearTape:
         v = torch.zeros_like(r, requires_grad=True)
         grads = torch.autograd.grad(r, self.uncovered, v, create_graph=True, allow_unused=True)
         for p, g in zip(self.uncovered, grads, strict=True):
-            if g is None:
+            if g is None or not g.requires_grad:  # zero for every v
                 continue
             for i, entry in enumerate(g.reshape(-1)):
                 column = torch.autograd.grad(entry, v, retain_graph=True, allow_unused=True)[0]
@@ -425,6 +449,9 @@ class LinearTape:
                     # in the same way as the derivative channels.
                     a = d.movedim((2, 0, -1), (0, 1, 2)).reshape(n, k * d.shape[-1], -1)
                     b = _by_points(f)
+                    if a.dtype != b.dtype:  # under autocast
+                        dtype = torch.promote_types(a.dtype, b.dtype)
+                        a, b = a.to(dtype), b.to(dtype)
                     # On the CPU a few points at a time: the products then stay in the cache.
                     bytes_per_point = k * f.weight.numel() * part.element_size()
                     size = n if part.is_cuda else max(1, 3 * 2**20 // bytes_per_point)
@@ -612,7 +639,7 @@ class CotangentCache:
             starts = [start for call in calls for start, _ in call.parts]
             if len(set(starts)) < len(starts) or any(call.x.shape[1] > 16 for call in calls):
                 continue
-            done.add(key)
+            part, cancels = self._zeros(self.num_rows), torch.zeros((), dtype=torch.bool, device=self.device)
             for call in calls:
                 q = call.x.shape[1] if key == call.weight else call.values
                 x = call.x if key == call.weight else None
@@ -622,7 +649,14 @@ class CotangentCache:
                     products = torch.bmm(a, a.mT).view(n, k, q, q)
                     if x is not None:
                         products *= torch.bmm(x, x.mT).unsqueeze(1)
-                    out[start : start + n * k] += products.sum((2, 3)).view(-1)
+                    total = products.sum((2, 3))
+                    if q > 1:  # of terms that nearly cancel, only the rounding errors would be left
+                        size = products.diagonal(dim1=2, dim2=3).sum(2)
+                        cancels = cancels | ((size > 0) & (total < 1e-6 * size)).any()
+                    part[start : start + n * k] += total.view(-1)
+            if not cancels.item():
+                out += part
+                done.add(key)
         for _, J in self.tiles(skip=done):
             out += J.square().sum(1)
         return out.clamp_min_(0)
@@ -655,7 +689,10 @@ class CotangentCache:
 
 
 class _DenseJacobian:
-    """A stored ``J`` with those methods of :class:`CotangentCache` that :class:`TapeOperator` needs."""
+    """A stored ``J`` with those methods of :class:`CotangentCache` that :class:`TapeOperator` needs.
+
+    It does not know which columns belong to which parameter, so :meth:`tiles` ignores ``skip``.
+    """
 
     calls: tuple = ()
 
@@ -755,6 +792,8 @@ class TapeOperator:
 
     def tiles(self, J, skip: Iterable[int] = ()) -> Iterator[tuple[slice | Tensor, Tensor]]:
         """Columns of one part, at most about ``TILE_BYTES`` at a time."""
+        if J.num_rows == 0:
+            return iter(())
         size = self.TILE_BYTES * 8 // (torch.finfo(J.dtype).bits * J.num_rows)
         return J.tiles(skip=skip, size=max(1, min(size, 4096)))
 
@@ -772,24 +811,29 @@ class TapeOperator:
 
 def autograd_jacobian(r: Tensor, params: Sequence[nn.Parameter], chunk: int = 256) -> Tensor:
     """Jacobian of a real residual vector by batched reverse mode; no structure assumed."""
-    rows = []
+    if not r.requires_grad or r.numel() == 0:
+        return r.new_zeros(r.numel(), sum(p.numel() for p in params))
+
+    def rows(grads: Sequence[Tensor | None], m: int) -> Tensor:
+        found = zip(grads, params, strict=True)
+        return torch.cat(
+            [r.new_zeros(m, p.numel()) if g is None else g.reshape(m, p.numel()) for g, p in found], dim=1
+        )
+
+    J = []
     for start in range(0, r.numel(), chunk):
         m = min(chunk, r.numel() - start)
         seeds = r.new_zeros(m, r.numel())
         seeds[torch.arange(m), start + torch.arange(m)] = 1
-        grads = torch.autograd.grad(
-            r, params, seeds, retain_graph=True, allow_unused=True, is_grads_batched=True
-        )
-        rows.append(
-            torch.cat(
-                [
-                    r.new_zeros(m, p.numel()) if g is None else g.reshape(m, -1)
-                    for g, p in zip(grads, params, strict=True)
-                ],
-                dim=1,
+        try:
+            grads = torch.autograd.grad(
+                r, params, seeds, retain_graph=True, allow_unused=True, is_grads_batched=True
             )
-        )
-    return torch.cat(rows)
+            J.append(rows(grads, m))
+        except RuntimeError:  # an operation that vmap cannot handle
+            for i in range(start, start + m):
+                J.append(rows(torch.autograd.grad(r[i], params, retain_graph=True, allow_unused=True), 1))
+    return torch.cat(J)
 
 
 def check_jacobian(J: Tensor | CotangentCache, r: Tensor, params: Sequence[nn.Parameter]) -> float:
@@ -799,11 +843,17 @@ def check_jacobian(J: Tensor | CotangentCache, r: Tensor, params: Sequence[nn.Pa
     probability one).
     """
     v = torch.randn_like(r)
-    grads = torch.autograd.grad(r, params, v, retain_graph=True, allow_unused=True)
+    grads = [None] * len(params)
+    if r.requires_grad:
+        grads = torch.autograd.grad(r, params, v, retain_graph=True, allow_unused=True)
     exact = torch.cat(
         [r.new_zeros(p.numel()) if g is None else g.reshape(-1) for g, p in zip(grads, params, strict=True)]
     )
     product = J.mT @ v.to(J.dtype) if isinstance(J, Tensor) else J.vjp(v.to(J.dtype))
-    product = product.to(exact)
-    scale = exact.norm().clamp_min(torch.finfo(r.dtype).tiny)
-    return ((product - exact).norm() / scale).item()
+    exact, product = exact.to(torch.float64), product.to(torch.float64)
+    top = torch.maximum(exact.abs().max(), product.abs().max())  # squares of large entries overflow
+    if top == 0:
+        return 0.0
+    exact, product = exact / top, product / top
+    error, scale = torch.stack([(product - exact).norm(), exact.norm()]).tolist()
+    return error / max(scale, 1e-300)

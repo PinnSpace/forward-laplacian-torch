@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import string
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import NamedTuple
 
 import torch
@@ -54,7 +55,32 @@ class Derivatives(NamedTuple):
 # A QR factorisation of the first weights pays off if it saves this many entries per layer.
 QR_MIN_SAVING = {"cpu": 2**18, "cuda": 2**22}
 
-_batched = torch._C._functorch.is_batchedtensor  # true inside torch.func.vmap
+_functorch = torch._C._functorch
+
+
+def _levels(t: Tensor | None) -> set[int]:
+    """The (nested) calls of ``torch.func.vmap`` that batch ``t``."""
+    levels = set()
+    while t is not None and _functorch.is_functorch_wrapped_tensor(t):
+        if _functorch.is_batchedtensor(t):
+            levels.add(_functorch.maybe_get_level(t))
+        t = _functorch.get_unwrapped(t)
+    return levels
+
+
+def _batched(*tensors: Tensor | None) -> bool:
+    """Whether ``vmap`` is at work, that of ``torch.func`` or the one behind ``is_grads_batched=True``."""
+    return any(
+        t is not None and (bool(_levels(t)) or torch._C._dispatch_keys(t).has("Batched")) for t in tensors
+    )
+
+
+def _writable(out: Tensor, *operands: Tensor | None) -> Tensor:
+    """``out``, or a copy batched like the ``operands`` where ``vmap`` could not write them into it."""
+    for t in operands:
+        if not _levels(t) <= _levels(out):
+            out = out + t.new_zeros((), dtype=out.dtype)
+    return out
 
 
 def _addcmul(out: Tensor, a: Tensor, b: Tensor) -> None:
@@ -127,14 +153,16 @@ class _Metric:
 def _compose(x: Tensor, metric: _Metric, f: Tensor, df: Tensor, d2f: Tensor) -> tuple[Tensor, Tensor]:
     """Channels of an elementwise function applied to a jet ``x``, and ``Q(x, x)``."""
     out, square = x * df, metric.square(x[1:-1])
+    out = _writable(out, f, d2f, square)
     out[0] = f
     _addcmul(out[-1], d2f, square)
     return out, square
 
 
 def _compose_vjp(out: Tensor, x: Tensor, metric: _Metric, g: Tensor, square, d2, d3) -> Tensor:
-    """Complete the cotangent of ``x`` in :func:`_compose`, given ``out = g * df``, in place."""
+    """Complete the cotangent of ``x`` in :func:`_compose`, given ``out = g * df``, in place if possible."""
     g_lap = g[-1]
+    out = _writable(out, g, x, square, d2, d3, metric.weights, metric.matrix)
     out[0] += d2 * (g[1:] * x[1:]).sum(0) + d3 * g_lap * square
     metric.add_square_vjp(out[1:-1], x[1:-1], d2 * g_lap)
     return out
@@ -178,7 +206,7 @@ class _Elementwise(torch.autograd.Function):
         # little to the peak memory of a GPU.
         n = x.shape[1]
         chunks = min(n, x.numel() * x.element_size() // (2**25 if x.is_cuda else 2**21))
-        if torch.is_grad_enabled() or x.ndim != 3 or chunks < 2 or _batched(g):
+        if torch.is_grad_enabled() or x.ndim != 3 or chunks < 2 or _batched(g, *ctx.saved_tensors):
             return _compose_vjp(g * d1, x, metric, g, square, d2, d3), None, None, None, None
         out = torch.empty_like(g)
         for i in range(chunks):
@@ -198,7 +226,7 @@ class _Linear(torch.autograd.Function):
 
     @staticmethod
     def forward(x, weight, bias):
-        out = F.linear(x, weight)
+        out = _writable(F.linear(x, weight), bias)
         out[0] += bias
         return out
 
@@ -359,8 +387,21 @@ class Jet:
     def __repr__(self) -> str:
         return f"Jet(shape={tuple(self.shape)}, directions={self.data.shape[0] - 2})"
 
+    def __eq__(self, other):
+        raise NotImplementedError("comparisons on a Jet are discontinuous and have no forward-Laplacian rule")
+
+    __ne__ = __eq__
+    __hash__ = object.__hash__
+
     def _new(self, data: Tensor) -> Jet:
         return Jet(data, self.metric)
+
+    def _shifted(self, value: Tensor, constant) -> Jet:
+        """The jet with another ``value``, the old one plus or minus ``constant``."""
+        if value.ndim > self.ndim:
+            raise ValueError(f"constant of shape {tuple(constant.shape)} has more axes than {self}")
+        rest = self.data[1:].expand(-1, *value.shape)
+        return self._new(torch.cat([value.unsqueeze(0), rest.to(value.dtype)]))
 
     # -- propagation rules ---------------------------------------------------
     def apply(self, f: Tensor, df: Tensor, d2f: Tensor) -> Jet:
@@ -370,18 +411,18 @@ class Jet:
         return self._new(torch.cat([f.unsqueeze(0), rest[:-1], lap.unsqueeze(0)]))
 
     def linear(self, weight: Tensor, bias: Tensor | None = None) -> Jet:
+        if self.ndim < 2:
+            raise NotImplementedError("linear layers need a feature axis after the points")
         if bias is None:
             return self._new(F.linear(self.data, weight))
         return self._new(_Linear.apply(self.data, weight, bias))
 
     def __add__(self, other) -> Jet:
-        if isinstance(other, Jet):
-            return self._new(self.data + other.data)
-        value = self.value + other
-        if value.ndim > self.ndim:
-            raise ValueError(f"constant of shape {tuple(other.shape)} has more axes than {self}")
-        rest = self.data[1:].expand(-1, *value.shape)
-        return self._new(torch.cat([value.unsqueeze(0), rest.to(value.dtype)]))
+        if not isinstance(other, Jet):
+            return self._shifted(self.value + other, other)
+        if self.ndim != other.ndim:
+            raise ValueError(f"cannot add jets of shape {self.shape} and {other.shape}")
+        return self._new(self.data + other.data)
 
     __radd__ = __add__
 
@@ -389,7 +430,8 @@ class Jet:
         return self._new(-self.data)
 
     def __sub__(self, other) -> Jet:
-        return self + (-other)
+        # A constant is not negated on its own: that wraps around for unsigned integers.
+        return self + (-other) if isinstance(other, Jet) else self._shifted(self.value - other, other)
 
     def __rsub__(self, other) -> Jet:
         return (-self) + other
@@ -409,7 +451,11 @@ class Jet:
     __rmul__ = __mul__
 
     def __truediv__(self, other) -> Jet:
-        return self * (torch.reciprocal(other) if isinstance(other, Jet) else 1 / other)
+        if isinstance(other, Jet):
+            return self * torch.reciprocal(other)
+        if isinstance(other, Tensor) and other.ndim > self.ndim:
+            raise ValueError(f"constant of shape {tuple(other.shape)} has more axes than {self}")
+        return self._new(self.data / other)  # 1 / other would be rounded to the precision of other
 
     def __rtruediv__(self, other) -> Jet:
         return torch.reciprocal(self) * other
@@ -508,10 +554,6 @@ class Jet:
     def clone(self) -> Jet:
         return self._new(self.data.clone())
 
-    def _last_axis(self, dim: int) -> None:
-        if self.ndim < 2 or dim not in (-1, self.ndim - 1):
-            raise NotImplementedError("Jet reductions act on the last (feature) axis only")
-
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
         rule = _RULES.get(func)
@@ -552,23 +594,25 @@ def _silu(x, third=False):
 def _gelu(x, third=False):
     if x.is_complex():
         raise NotImplementedError("gelu is only supported for real jets")
-    pdf = torch.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
+    y = x.clamp(-40, 40)  # the density is zero beyond, where powers of x may overflow
+    pdf = torch.exp(-0.5 * y * y) / math.sqrt(2 * math.pi)
     cdf = 0.5 * torch.erfc(-x / math.sqrt(2))
-    out = x * cdf, cdf + x * pdf, pdf * (2 - x * x)
-    return (*out, pdf * x * (x * x - 4)) if third else out
+    out = x * cdf, cdf + y * pdf, pdf * (2 - y * y)
+    return (*out, pdf * y * (y * y - 4)) if third else out
 
 
 def _gelu_tanh(x, third=False):
     if x.is_complex():
         raise NotImplementedError("gelu is only supported for real jets")
     c, k = math.sqrt(2 / math.pi), 0.044715
-    t = torch.tanh(c * (x + k * x**3))
+    y = x.clamp(-40, 40)  # tanh is one to rounding beyond, where powers of x may overflow
+    t = torch.tanh(c * (y + k * y**3))
     s = 1 - t * t
-    w1, w2, w3 = c * (1 + 3 * k * x * x), 6 * c * k * x, 6 * c * k
+    w1, w2, w3 = c * (1 + 3 * k * y * y), 6 * c * k * y, 6 * c * k
     h = 0.5 * (1 + t), 0.5 * s * w1, 0.5 * s * (w2 - 2 * t * w1 * w1)
     if third:
         h = *h, 0.5 * s * (w3 - 6 * t * w1 * w2 - 2 * (1 - 3 * t * t) * w1**3)
-    return _times_x(x, h)
+    return (x * h[0], *_times_x(y, h)[1:])
 
 
 def _sin(x, third=False):
@@ -609,10 +653,14 @@ def _sqrt(x, third=False):
     return (*out, 0.75 * d / (x * x)) if third else out
 
 
-def _softplus(x, third=False):
+def _softplus(x, third=False, beta=1, threshold=20):
     if x.is_complex():
         raise NotImplementedError("softplus is only supported for real jets")
-    return (torch.nn.functional.softplus(x), *_sigmoid(x, third)[: 3 if third else 2])
+    y = x * beta
+    s = _sigmoid(y, third)[: 3 if third else 2]
+    linear = y > threshold  # as in PyTorch, where softplus is x itself from here on
+    out = F.softplus(x, beta, threshold), s[0].masked_fill(linear, 1)
+    return (*out, *((beta**i * d).masked_fill(linear, 0) for i, d in enumerate(s[1:], 1)))
 
 
 def _mish(x, third=False):
@@ -702,13 +750,20 @@ def _rsqrt(x, third=False):
 
 
 def _elementwise(fn: Callable) -> Callable:
-    def rule(jet: Jet, inplace: bool = False) -> Jet:
+    def compose(jet: Jet) -> Jet:
         metric = jet.metric
         if jet.data.is_complex() or metric.learnable:
             return jet.apply(*fn(jet.value))
         if not (torch.is_grad_enabled() and jet.data.requires_grad):
             return jet._new(_compose(jet.data, metric, *fn(jet.value))[0])
         return jet._new(_Elementwise.apply(jet.data, metric.weights, metric.matrix, metric.index, fn)[0])
+
+    def rule(jet: Jet, inplace: bool = False) -> Jet:
+        out = compose(jet)
+        if not inplace:
+            return out
+        jet.data = out.data  # the jet changes, but no tensor that autograd or LinearTape may hold
+        return jet
 
     return rule
 
@@ -720,22 +775,17 @@ def _gelu_rule(jet: Jet, approximate: str = "none") -> Jet:
 def _cat(jets: Sequence[Jet], dim: int = 0) -> Jet:
     if not all(isinstance(j, Jet) for j in jets):
         raise NotImplementedError("torch.cat cannot mix jets and plain tensors")
-    jets[0]._last_axis(dim)
-    return jets[0]._new(torch.cat([j.data for j in jets], dim=-1))
+    return jets[0]._new(torch.cat([j.data for j in jets], dim=_shift_dim(dim, jets[0].ndim)))
 
 
 def _stack(jets: Sequence[Jet], dim: int = 0) -> Jet:
     if not all(isinstance(j, Jet) for j in jets):
         raise NotImplementedError("torch.stack cannot mix jets and plain tensors")
-    if dim not in (-1, jets[0].ndim):
-        raise NotImplementedError("torch.stack puts jets along a new last axis, dim=-1")
-    return jets[0]._new(torch.stack([j.data for j in jets], dim=-1))
+    return jets[0]._new(torch.stack([j.data for j in jets], dim=_shift_dim(dim, jets[0].ndim + 1)))
 
 
 def _softplus_rule(jet: Jet, beta: float = 1, threshold: float = 20) -> Jet:
-    if beta != 1:
-        return _elementwise(_softplus)(jet * beta) * (1 / beta)
-    return _elementwise(_softplus)(jet)
+    return _elementwise(partial(_softplus, beta=beta, threshold=threshold))(jet)
 
 
 def _linear(jet, weight, bias=None):
@@ -863,7 +913,9 @@ def _safe_softmax(x: Tensor, dims: tuple[int, ...]) -> tuple[Tensor, Tensor, Ten
     if len(dims) == 1:
         p = torch.softmax(safe, dims[0])
     else:
-        p = torch.exp(safe - torch.logsumexp(safe, dims, keepdim=True))
+        # Shifted first, so that p does not carry the rounding errors of large logits.
+        shifted = safe - safe.detach().amax(dims, keepdim=True)
+        p = torch.exp(shifted - torch.logsumexp(shifted, dims, keepdim=True))
     return p.masked_fill(masked, 0), masked, safe
 
 
@@ -943,6 +995,8 @@ def _bmm(a, b) -> Jet:
 
 def _einsum(equation: str, *operands) -> Jet:
     """Up to two jets, whose first axis must be the first one of the result as well."""
+    if not isinstance(equation, str):
+        raise NotImplementedError("torch.einsum on a Jet requires string equation syntax")
     inputs, arrow, output = equation.replace(" ", "").partition("->")
     terms = inputs.split(",")
     if len(terms) != len(operands):
@@ -1019,11 +1073,15 @@ def _mul(a, b):
 
 
 def _add(a, b, *, alpha=1):
-    return a + b * alpha if isinstance(a, Jet) else (b * alpha) + a
+    if isinstance(b, Jet):
+        return b * alpha + a
+    return a._shifted(torch.add(a.value, b, alpha=alpha), b)
 
 
 def _sub(a, b, *, alpha=1):
-    return a - b * alpha if isinstance(a, Jet) else (-(b * alpha)) + a
+    if isinstance(b, Jet):
+        return -(b * alpha) + a
+    return a._shifted(torch.sub(a.value, b, alpha=alpha), b)
 
 
 def _div(a, b):
@@ -1148,6 +1206,8 @@ def as_complex(out):
     Works on tensors and on jets, so an ansatz can multiply the complex field by
     phases or envelopes before the derivatives are read off.
     """
+    if isinstance(out, Jet) and out.ndim < 2:
+        raise ValueError("as_complex on a Jet needs a feature axis after the points")
     data = out.data if isinstance(out, Jet) else out
     if data.is_complex():
         raise ValueError("input to as_complex is already complex")
@@ -1183,8 +1243,8 @@ def forward_laplacian(
     If ``model`` is an ``nn.Sequential`` whose first layer is an ``nn.Linear`` with fewer outputs
     than there are coordinates, large batches propagate one direction per output instead. The
     results are the same. Parameter gradients of a loss that contains ``grad`` then need first
-    weights of full rank and are ``nan`` otherwise; those of the value and Laplacian do not. Pass
-    ``lambda x: model(x)`` to avoid this.
+    weights of full rank and are ``nan`` otherwise; for the value and Laplacian alone, only
+    second-order gradients do. Pass ``lambda x: model(x)`` to avoid this.
     """
     if x.ndim < 2 or not x.is_floating_point():
         raise ValueError(f"x must be a real tensor of shape (N, ..., d), got {tuple(x.shape)} {x.dtype}")
@@ -1235,6 +1295,8 @@ def forward_operator(
     _check_points(x)
     if (A is None) == (sigma is None):
         raise ValueError("pass exactly one of A and sigma")
+    if any(c is not None and c.is_complex() for c in (A, sigma, drift)):
+        raise ValueError("forward_operator expects real coefficients A, sigma, and drift")
     n, d = x.shape
     index = _normalize_dims(dims, d)
     k = len(index)
@@ -1251,12 +1313,13 @@ def forward_operator(
             raise ValueError(f"sigma must have shape ({k}, r) or ({n}, {k}, r)")
         if not grad:
             # With the factor 1/2 inside the directions the form Q is a plain sum of squares.
-            along = (coeff * math.sqrt(0.5)).movedim(-1, 0).reshape(coeff.shape[-1], -1, k)
+            points = 1 if coeff.ndim == 2 else n
+            along = (coeff * math.sqrt(0.5)).movedim(-1, 0).reshape(coeff.shape[-1], points, k)
             return _propagate(model, x, index, _Metric(), False, complex_output, along, drift)
         coeff = coeff @ coeff.mT
 
     if coeff.shape in ((k, k), (n, k, k)):
-        form = {"matrix": 0.25 * (coeff + coeff.mT)}
+        form = {"matrix": 0.25 * coeff + 0.25 * coeff.mT}
     elif coeff.shape == (k,):
         form = {"weights": 0.5 * coeff}
     elif coeff.shape == (n, k):
@@ -1325,16 +1388,20 @@ def _first_layer(model, kind: type):
     """The first layer of a plain ``nn.Sequential`` if it is exactly a ``kind``.
 
     Its jet can then be written down instead of propagated. Hooks, such as those of
-    ``LinearTape``, have to see the layer being called.
+    ``LinearTape``, have to see the layer being called, and so does a ``forward`` of its own.
     """
-    if type(model) is not nn.Sequential or len(model) == 0 or _has_hooks(model):
+    if type(model) is not nn.Sequential or len(model) == 0 or not _is_plain(model):
         return None
     first = next(iter(model))
-    return first if type(first) is kind and not _has_hooks(first) else None
+    return first if type(first) is kind and _is_plain(first) else None
 
 
-def _has_hooks(m: nn.Module) -> bool:
-    return bool(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks)
+def _is_plain(m: nn.Module) -> bool:
+    """Whether calling ``m`` runs the ``forward`` of its class and nothing else."""
+    hooks = ("forward_hooks", "forward_pre_hooks", "backward_hooks", "backward_pre_hooks")
+    return "forward" not in m.__dict__ and not any(
+        getattr(m, f"_{name}", None) or getattr(nn.modules.module, f"_global_{name}", None) for name in hooks
+    )
 
 
 def _run(model, data: Tensor, metric: _Metric, complex_output: bool, skip: int) -> Jet:

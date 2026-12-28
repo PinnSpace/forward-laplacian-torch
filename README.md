@@ -273,7 +273,7 @@ The jumps in the Schrödinger curves mark the start of a new time window. Adam i
 - Not every problem can be trained directly. Allen-Cahn with `ε = 0.0025` ends in a wrong solution (error 0.96); continuation in `ε` with `fit_sequential` solves it on 3 of 3 seeds.
 - K-FAC with `scaling="marquardt"` or `"marquardt_decay"` can train much worse than with `"identity"`.
 - `AffineModel.from_data` depends on the sample: its worst seed had an error of 9.9e-4, against 6.8e-4 with known scales.
-- If the input is wider than the first layer and that layer's weights lose full rank, parameter gradients of a loss that contains `grad` are `nan`. Pass `lambda x: net(x)` to avoid this.
+- If the input is wider than the first layer and that layer's weights lose full rank, parameter gradients of a loss that contains `grad` are `nan`, and so are second-order gradients of a loss of the value or Laplacian. Pass `lambda x: net(x)` to avoid this.
 - More than 64 trainable parameters outside the layers listed above, such as those of `BatchNorm`, require the slower general Jacobian.
 - In `float32`, parameters without any effect, such as a common shift of the biases before a `LayerNorm` or the bias of attention keys, have Jacobian columns of up to about 1e-7 relative to the largest instead of zero.
 - `torch.func.jvp` and `jacfwd` cannot differentiate through the elementwise rules; reverse mode can, to any order.

@@ -27,7 +27,7 @@ Numbers come from [`ml_stress_after.json`](https://github.com/PinnSpace/forward-
 - it saves enough: `N * (d - H) * H` of at least `2^18` on the CPU and `2^22` on the GPU (`QR_MIN_SAVING`);
 - all coordinates are differentiated, or `grad=False`.
 
-`LevenbergMarquardt` hooks the layers while it linearises, so there it speeds up the trial evaluations only. `forward_operator` does not use it. If the first weights lose full rank, the parameter gradient of a loss that contains `grad` is `nan`; losses of the value and Laplacian alone are not affected.
+`LevenbergMarquardt` hooks the layers while it linearises, so there it speeds up the trial evaluations only. `forward_operator` does not use it. If the first weights lose full rank, the parameter gradient of a loss that contains `grad` is `nan`; for losses of the value and Laplacian alone only second-order gradients are.
 
 **Center the inputs.** The mean of points in `[0, 1]^d` has length `sqrt(d) / 2` and enters every unit of the first layer. Train on `z = x - 0.5`. Median error of three seeds after 4 seconds, raw → centered †: in 100D 6.5e-3 → 1.3e-3 with Woodbury and 9.2e-4 → 5.2e-4 with `solver="cg"`; in 20D 3.8e-3 → 1.3e-3 with `solver="cg"`, but no gain with Woodbury (1.4e-3 → 2.1e-3).
 
@@ -191,7 +191,7 @@ fl.fit_sequential(net, [0.04, 0.01, 0.0025, 0.0025], make_residuals, steps=25)
 - `step_chunked` with the default solver needs several `P x P` matrices in `float64`. It runs out of memory at `P = 19329` on 8 GB; use `solver="cg"`.
 - Allen-Cahn at small `eps` fails without continuation.
 - K-FAC with `"marquardt"` or `"marquardt_decay"` can be far worse than with `"identity"`.
-- On the QR path (`d > H`) a rank-deficient first weight matrix gives `nan` in the parameter gradient of a loss that contains `grad`. `lambda x: net(x)` avoids the path.
+- On the QR path (`d > H`) a rank-deficient first weight matrix gives `nan` in the parameter gradient of a loss that contains `grad`, and in second-order gradients of any loss. `lambda x: net(x)` avoids the path.
 - `BatchNorm` works in `eval()` mode only, and its trainable scale and bias count among the at most 64 parameters outside the layers with a fast Jacobian. Above that, the slow autograd Jacobian is used, with a warning. Freeze them or use `LayerNorm`.
 - Some parameters have no effect in exact arithmetic: the bias of the keys in softmax attention, and a common shift of the biases right before a `LayerNorm`. In `float32` their columns of `J` are rounding errors of up to about 1e-7 relative to the largest column † (1e-16 in `float64`). Harmless with damping, but `bias=False` in these places is cleaner.
 - `solver="cg"` steps are approximate. For the last digits switch to a direct solve in `float64`.
