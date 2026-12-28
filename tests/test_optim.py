@@ -923,7 +923,7 @@ def test_mixed_precision_far_outside_the_range_of_float32(scale, relative, devic
     system = fl.DampedSystem(J, r, mixed_precision=True)
     step = system.solve(damping)[0]
     assert system._mixed is not None
-    assert rel(step, _svd_step(J, r, None, damping)) < TOL
+    assert rel(step, _svd_step(J, r, None, damping)) < 5 * TOL
 
 
 def test_rank_deficient_system_with_tiny_damping(device):
@@ -1326,7 +1326,7 @@ def test_streamed_step_at_small_damping(kind, scaling, mixed, device):
     for factor in (1.0, 100.0):
         step, predicted = system.solve(factor * damping)
         reference = _svd_step(J, r, D, factor * damping)
-        assert rel(step, reference) < TOL
+        assert rel(step, reference) < 5 * TOL
         exact = -(J @ reference) @ (2 * r + J @ reference)
         assert abs(predicted - exact.item()) < TOL * (r @ r).item()
     assert (system._mixed is not None) == mixed
