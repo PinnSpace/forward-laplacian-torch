@@ -522,6 +522,38 @@ def test_learnable_coefficients_keep_the_fast_jacobian(device):
     assert abs(model.kappa.item() - kappa) < 1e-3
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_extra_vector_columns(device, monkeypatch, fallback):
+    net = fl.mlp([1, 6, 1]).to(device)
+    net.coeff = nn.Parameter(torch.randn(3, 13, device=device))
+    x = torch.randn(17, 1, device=device)
+    basis = torch.randn(17, 39, device=device)
+
+    def residual():
+        return net(x) * torch.sin(basis @ net.coeff.reshape(-1, 1))
+
+    params = list(net.parameters())
+    expected = autograd_jacobian(residual().flatten(), params)
+    grad = torch.autograd.grad
+    batches = []
+
+    def record(*args, **kwargs):
+        if kwargs.get("is_grads_batched"):
+            batches.append(len(args[2]))
+            if fallback:
+                raise RuntimeError("no vmap rule")
+        return grad(*args, **kwargs)
+
+    monkeypatch.setattr(torch.autograd, "grad", record)
+    with LinearTape(net, params) as tape:
+        blocks = [residual()]
+        torch.testing.assert_close(tape.jacobian(blocks), expected)
+        cache = tape.cotangents(blocks, x.dtype)
+        v = torch.randn(expected.shape[1], device=device)
+        torch.testing.assert_close(cache.jvp(v), expected @ v)
+    assert batches == ([16] if fallback else [16, 16, 7]) * 2
+
+
 def test_many_parameters_outside_linear_layers_use_the_fallback():
     class Free(nn.Module):
         def __init__(self):
@@ -1515,6 +1547,76 @@ def test_operator_of_several_parts(device):
         op = TapeOperator((), torch.float64, source=source, num_rows=wrong, num_params=7, device=device)
         with pytest.raises(ValueError, match="differs between calls"):
             op.vjp(torch.randn(wrong, device=device))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_batch_cg_products(device, dtype):
+    net = fl.mlp([3, 8, 8, 2]).to(device, dtype)
+    net[2].weight.requires_grad_(False)
+    params = [p for p in net.parameters() if p.requires_grad]
+    parts = []
+    for n in (20, 20, 13, 9, 4):
+        x = torch.randn(n, 3, device=device, dtype=dtype)
+        with LinearTape(net, params) as tape:
+            value, _, lap = fl.forward_laplacian(net, x, complex_output=True)
+            part = tape.cotangents([lap + value.square()], dtype)
+            part.labels[0] = "a" if n > 9 else "b"
+            parts.append(part)
+    op = TapeOperator(parts, torch.float64)
+    v = torch.randn(op.num_params, device=device)
+    z = torch.randn(op.num_rows, device=device)
+    reference = op.normal(v), op.vjp(z)
+    op.batch_chunks(2 * parts[0].num_bytes)
+    assert [p.num_rows for p in op.parts] == [80, 26, 26]
+    tol = 2e-6 if dtype == torch.float32 else 1e-13
+    torch.testing.assert_close((op.normal(v), op.vjp(z)), reference, rtol=tol, atol=tol * v.norm().item())
+
+
+def test_batch_cg_fallback(monkeypatch):
+    net, closure = _cache_problem("plain", "cpu")
+    with LinearTape(net, list(net.parameters())) as tape:
+        blocks = closure()
+        both = tape.cotangents(blocks, torch.float64)
+        single = tape.cotangents(blocks[:1], torch.float64)
+    op = TapeOperator([both, both, single, single], torch.float64)
+    v = torch.randn(op.num_params)
+    expected = op.normal(v)
+
+    def fail(*args):
+        raise torch.OutOfMemoryError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(single), "_stack_rows", fail)
+        op.batch_chunks(2**20)
+        assert len(op.parts) == 4
+        torch.testing.assert_close(op.normal(v), expected)
+    op.batch_chunks(2**20)
+    assert len(op.parts) == 3
+    torch.testing.assert_close(op.normal(v), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
+@pytest.mark.parametrize("precond", ["none", "kfac"])
+def test_chunked_cg_batched_step(precond, monkeypatch):
+    net, _, chunks = _chunk_problem("cuda", "complex")
+    start = _start(net)
+    options = dict(solver="cg", cg_precond=precond, damping=1.0, tolerance=1e-6)
+    sizes = []
+    original = TapeOperator.batch_chunks
+
+    def record(op, limit):
+        before = len(op.parts)
+        result = original(op, limit)
+        sizes.append((before, len(result.parts)))
+        return result
+
+    monkeypatch.setattr(TapeOperator, "batch_chunks", record)
+    a, da = _run_from(net, start, "step_chunked", chunks, **options)
+    assert not sizes
+    b, db = _run_from(net, start, "step_chunked", chunks, cg_batch_chunks=True, **options)
+    assert sizes == [(5, 1)]
+    assert a.accepted and b.accepted
+    assert rel(db, da) < 1e-8
 
 
 def test_operator_ignores_autocast(device):

@@ -2,12 +2,21 @@
 
 What to change when the defaults are too slow, run out of memory or do not converge.
 
-Numbers come from [`ml_stress_after.json`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/ml_stress_after.json) (cases S1 to S11 of [`ml_stress.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/ml_stress.py)) and [`tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md), measured on an i7-9700K and an RTX 2080 with 8 GB. Those marked † are separate, shorter runs on the same machine that are not in these files. Results are for one seed unless stated otherwise. `N` is the number of residuals, `P` of parameters, `d` of input coordinates and `H` the width of the first layer.
+`N` counts residuals, `P` parameters, `d` input coordinates and `H` first-layer outputs.
+The [benchmark commands](#benchmark-your-setup) cover the new performance options.
+Earlier results come from [the stress tests](benchmarks/results/ml_stress_after.json)
+(S1 to S11 of [`ml_stress.py`](benchmarks/ml_stress.py)) and [the baseline tables](benchmarks/results/tables.md)
+on an i7-9700K and an RTX 2080 with 8 GB. A dagger (†) marks shorter runs on the same
+machine outside those files. Results use one seed unless stated otherwise.
 
 ## Where to start
 
 | situation | setting |
 |---|---|
+| One hidden layer or many more inputs than hidden units | [Pass the sequential model directly](#input-dimension) |
+| Repeated first-order training or evaluation at one CUDA batch shape | [CUDA graphs](#cuda-graphs) |
+| Float32 tanh MLP on NVIDIA CUDA, including variable batch sizes | [Fused kernels](#fused-cuda-kernels) |
+| CUDA `step_chunked` with many small chunks and `solver="cg"` | [Batch CG products](#batching-matrix-free-products-on-cuda) if memory allows |
 | `P` up to a few thousand, high accuracy | `float64`, all defaults |
 | `N < P`, fresh points, GPU | `float32`, `tolerance=1e-3` |
 | `P >= 10,000` and thousands of points | `float32`, `solver="cg"` |
@@ -17,14 +26,256 @@ Numbers come from [`ml_stress_after.json`](https://github.com/PinnSpace/forward-
 | outliers in data | `loss="cauchy"` or `"huber"` with `loss_scale` |
 | stuck in a wrong solution | continuation with `fit_sequential` |
 
+## Benchmark your setup
+
+Run from the repository root. Use `python -m pip install -e ".[dev,bench]"` to
+install the checkout. Check `python -c "import fltorch; print(fltorch.__file__)"`
+if an option is missing. The examples below use this checkout. For comparisons
+with older revisions, use the same benchmark script in both working trees.
+
+| Question | Command | What to compare |
+|---|---|---|
+| How fast are the automatic shortcuts? | `python -m benchmarks.bench_paths` | CPU and available CUDA timings. Run on each revision for a before/after comparison. |
+| How much do [MLP contractions](#mlp-contractions) save? | `python -m benchmarks.bench_contractions` | Time, CUDA memory and numerical differences with and without the contractions. Use `--device cpu` for CPU. |
+| Does graph setup pay for itself? | `python benchmarks/bench_cuda.py` | Setup time, evaluation, backward and a full Adam step |
+| Should I use fusion, replay or both? | `python benchmarks/bench_fused.py` | Four paths on the same network, checked against ordinary execution |
+| Should I group CG chunks? | `python -m benchmarks.bench_chunked_cg` | Whole LM steps, peak allocations, trial counts and loss differences |
+| Does grouping reach the same loss sooner? | `python -m benchmarks.bench_chunked_cg --target` | Independent runs from the same weights, up to 30 steps |
+
+### CUDA timings
+
+These are [`bench_fused.py`](benchmarks/bench_fused.py) results on an RTX 2080 with
+PyTorch 2.11.0+cu128. The network has four inputs, one output and tanh hidden
+layers of width 64. All four paths use float32 and `grad=False`. Times are median
+milliseconds after warmup, excluding compilation and graph setup. Backward rows
+include the forward pass and the parameter gradient of the mean squared Laplacian.
+
+| Work | Points | Hidden layers | Ordinary | Fusion | Replay | Both |
+|---|---:|---:|---:|---:|---:|---:|
+| Evaluate | 1,024 | 4 | 2.017 | 0.627 | 0.348 | **0.205** |
+| Forward + backward | 1,024 | 4 | 4.886 | 1.843 | 0.943 | **0.801** |
+| Forward + backward | 1,024 | 8 | 9.025 | 3.014 | 1.665 | **1.107** |
+| Forward + backward | 16,384 | 4 | 7.557 | 2.901 | 7.545 | **2.886** |
+
+At 1,024 points, try replay first. At 16,384 points, fusion alone captured
+almost all the gain and still allowed variable batch sizes. Compare columns
+directly because the two speedups overlap. For a short run, divide setup time
+by the time saved per call to estimate how many calls repay setup.
+
+For a full training step, [`bench_cuda.py`](benchmarks/bench_cuda.py) measured
+5.384 ms with ordinary derivatives and 1.308 ms with replay at 1,024 points
+and four inputs. Both runs sampled fresh points and used PyTorch's fused Adam.
+The `fused=True` flag on Adam affects the optimizer only. To enable fltorch
+kernel fusion as well, set it separately on `fl.capture_laplacian`.
+
+### Before adopting a setting
+
+1. Start with ordinary derivatives. Record the device, PyTorch version, dtype,
+   layer sizes, batch size, `dims`, `grad`, seed and optimizer settings.
+2. Compare the value, requested spatial gradient, Laplacian and parameter
+   gradients on identical points and weights. Keep the same loss and precision.
+3. Measure the whole workload after warmup. Synchronize CUDA before and after
+   timing. Record setup time, peak memory and the number of calls per capture.
+4. Compare time to the same error on held-out points, including boundary data.
+   Check multiple seeds if convergence changes. For LM also record the chunk
+   size, damping, tolerance and number of trials.
+
+## Fused CUDA kernels
+
+For a plain float32 tanh MLP on NVIDIA CUDA, try `fused=True`. This is independent
+of graph replay. You can vary the batch size between calls with the first form.
+
+```python
+import torch
+import fltorch as fl
+
+net = fl.mlp([4, 64, 64, 64, 64, 1]).cuda().float()
+x = torch.rand(1024, 4, device="cuda", dtype=torch.float32)
+with torch.no_grad():
+    u, du, lap = fl.forward_laplacian(net, x, fused=True)
+
+# For repeated batches of the same shape, combine both optimizations.
+derivatives = fl.capture_laplacian(net, x, grad=False, fused=True)
+u, _, lap = derivatives(x)
+```
+
+Each thread computes the activation, tangent channels and Laplacian of a hidden
+unit at one point. The first layer reads the tangent seeds from the weights.
+Backward recomputes the local tanh derivatives instead of storing them between
+passes. With `grad=False` the last hidden layer omits the outgoing tangents.
+
+Use `fl.mlp([d, ..., m])` with its default tanh, biased linear layers, contiguous
+parameters and no hooks. The input must be a nonempty matrix with 1 to 32
+coordinates, all of which enter the Laplacian. The kernels support first-order
+backward through the returned derivatives. Leave `fused=False` for higher-order
+autograd, torch.func, autocast, LM, other models or partial Laplacians.
+Compilation happens once per device and input dimension per process. It uses
+private PyTorch NVRTC helpers tested on PyTorch 2.11.0+cu128. If unavailable,
+the ordinary implementation remains accessible with the default settings.
+
+Run `python benchmarks/bench_fused.py` for separate timings of ordinary execution,
+fusion, graph replay and both together. It checks the outputs and gradients before
+measuring the median of 50 synchronized calls. Setup and compilation are excluded.
+The training measurement differentiates the mean squared Laplacian with respect
+to all parameters and excludes the optimizer step.
+
+## CUDA graphs
+
+For repeated batches of the same shape, capture once outside the training loop.
+Capture before building a loss on the model. Holding an earlier autograd graph
+on the default stream can cause a CUDA stream error during backward capture.
+Use `torch.no_grad()` for any preliminary evaluation, as in the example above.
+This example minimizes a PDE residual with fresh points on every step.
+
+```python
+import torch
+import fltorch as fl
+
+net = fl.mlp([4, 64, 64, 64, 64, 1]).cuda().float()
+example = torch.rand(1024, 4, device="cuda", dtype=torch.float32)
+derivatives = fl.capture_laplacian(net, example, grad=False)
+opt = torch.optim.Adam(net.parameters(), lr=0.001, fused=True)
+for _ in range(500):
+    x = torch.rand_like(example)
+    opt.zero_grad(set_to_none=True)
+    u, _, lap = derivatives(x)
+    loss = (lap + u - x.sin().sum(1, keepdim=True)).square().mean()
+    loss.backward()
+    opt.step()
+```
+
+Use `grad=True` (the default) to return the spatial gradient as well. For evaluation
+only, create **and** call the function inside `torch.no_grad()`. Choose the model's
+training or evaluation mode before capture. Capture runs three warmups, so use a
+model without side effects. Parameters can change in place. Keep the same modules,
+buffers, mode, CUDA stream, point shape, dtype, device and input `requires_grad`.
+Finish backward before the next call. Returned values and gradients are copied
+out of the graph, so they remain valid after the next call.
+
+If the last batch is shorter, use ordinary `fl.forward_laplacian` for it or
+capture that shape separately. If the model changes mode, moves devices or
+replaces a parameter, capture again. For a loss that needs several forward
+calls on the same model before one backward, use ordinary execution.
+
+Use ordinary `forward_laplacian` for Levenberg-Marquardt, hooks, autocast, variable
+shapes, higher-order autograd or models whose control flow depends on the data.
+CUDA graphs reserve memory for intermediate results while the callable is alive.
+
+Run `python benchmarks/bench_cuda.py` to compare the same network and inputs with
+and without capture. The script checks all outputs, parameter gradients and the
+weights after 55 fused Adam steps. It reports setup separately and times the median
+of 50 synchronized calls after five warmups. Capture helps most when the cost of
+launching many small GPU operations dominates. At 16,384 points the 4D example
+already keeps an RTX 2080 busy and replay gives little benefit.
+
 ## Input dimension
 
-**`d <= H`.** One direction is propagated per coordinate; the cost grows linearly in `d`. Ask for `grad=False` if you do not need the gradient, and use `dims` to leave coordinates out.
+**One hidden layer.** For a plain `mlp([d, H, m])` with `m <= d`, `forward_laplacian` can
+compute the Laplacian of each hidden unit as `activation''(z_i) * sum_j W[i,j]**2`,
+where the sum runs over `dims`. It then applies the output weights. When you request
+the gradient, it multiplies the output weights by the activation derivatives before
+applying the input weights. This avoids storing an array of size `N * d * H`.
+The shortcut supports the built-in MLP activations in float32 and float64 and skips
+networks with hooks on the model or its layers.
+
+**Wide inputs and a constant matrix.** For `forward_operator` with a full constant
+matrix `A`, a plain first linear layer can reduce the problem to its output coordinates
+`z = W x + b`. The new matrix is `B A B^T`, with `B = W[:, dims]`. The full gradient
+is recovered by multiplying the gradient in `z` by `W`. This works for indefinite
+matrices and rank-deficient weights. On CPU the same shortcut handles a partial
+Laplacian with `grad=True`. Both require at least twice as many propagated directions
+as first-layer outputs and use the batch-size threshold below.
+
+**CPU timings.** [`bench_paths.py`](benchmarks/bench_paths.py) used 1,024 points,
+float32 and four CPU threads. The table compares the original implementation
+at `bb2c9e7` with the shortcuts using the same script. Each median covers 15 runs
+after three warmups, including backward through all three outputs and excluding
+the optimizer update. The script prints timings for the active revision only.
+
+| Case | Layer widths | Original (ms) | Automatic (ms) |
+|---|---|---:|---:|
+| One hidden layer | 32, 128, 1 | 15.93 | 1.68 |
+| Constant dense diffusion | 256, 32, 32, 32, 1 | 153.13 | 30.54 |
+| Laplacian over 255 of 256 coordinates, full gradient | 256, 32, 32, 32, 1 | 90.54 | 32.05 |
+
+### MLP contractions
+
+When the full gradient is needed but the second-order operator uses only a
+few directions, pass `sigma` directly to `forward_operator` or select `dims` in
+`forward_laplacian`. With `grad=True`, fltorch can push just those directions
+forward and multiply the output weights back through the activation derivatives
+for all `d` gradient components. This works under `torch.no_grad()` too. For
+point-dependent `sigma` it avoids forming a dense covariance at every point.
+
+For example, with `x` of shape `(2048, 100)` and a plain `mlp([100, 128, 128, 1])`:
+
+```python
+# S has shape (100, 5) or (2048, 100, 5). Both gradients have shape (2048, 1, 100).
+u, du, Lu = fl.forward_operator(net, x, sigma=S, grad=True)
+v, dv, lap = fl.forward_laplacian(net, x, dims=range(5), grad=True)
+```
+
+For `r` directions, `m` outputs and first hidden width `H`, this path requires
+`4 * (r + m) <= d`, `r + m <= H` and at least `2**22` entries in `N * d * H` on
+CUDA (`2**17` on CPU). The factor may have at most one column per selected coordinate.
+
+**Two hidden layers.** Even for the full Laplacian, a narrow first layer can
+save work. Let `B` be its weight restricted to the selected coordinates, `s`
+the first activation's slopes at one point and `v` one row of the next weight.
+The squared gradient norm `||(v * s) B||²` is the sum over `i,j` of
+`s[i] s[j] v[i] v[j] (B Bᵀ)[i,j]`. Flattening the pairs lets one matrix
+multiplication compute those norms for every point and second-layer unit.
+This avoids propagating a large array of tangents through the wider layer.
+The contraction runs before the QR shortcut on eligible networks.
+
+For widths `[d, H, K, m]`, this requires `H <= 64`, at least `H` selected
+coordinates, `2 * H <= K <= N`, `m <= d` and, for `grad=True`, `2 * m <= H`.
+The cutoff for `N * H * K` is `2**24` on CUDA or `2**19` on CPU.
+
+Both shortcuts use plain sequential MLPs with supported activations, 2D
+float32 or float64 points and no hooks. Pass the network directly and leave
+`fused=False`. LM's layer hooks disable these shortcuts during linearisation.
+The algebra is exact, but the order of floating-point operations changes.
+
+[`bench_contractions.py`](benchmarks/bench_contractions.py) on an RTX 2080 with
+PyTorch 2.11.0+cu128, float32 tanh, `grad=True`. Each median covers 15 calls
+after four warmups. The baseline disables only these two contractions, keeping
+QR available. Each training measurement includes forward and backward on the
+sum of the three mean squares, excluding the optimizer update. Memory is peak
+additional PyTorch allocation during that measurement.
+
+| Operator | Points | Widths | Evaluation (ms) | Forward + backward (ms) | Speedup with backward | Peak (MiB) |
+|---|---:|---|---:|---:|---:|---:|
+| Per-point `sigma`, 5 columns | 2048 | 100, 128, 128, 1 | 12.29 → 1.39 | 25.47 → 5.67 | 4.49× | 773 → 50 |
+| Laplacian over 5 coordinates | 2048 | 100, 128, 128, 1 | 5.14 → 1.23 | 13.70 → 5.97 | 2.29× | 553 → 40 |
+| Full Laplacian | 8192 | 128, 32, 256, 1 | 9.32 → 1.99 | 25.38 → 7.85 | 3.23× | 959 → 144 |
+
+To include sampling and optimization, run
+`python -m benchmarks.bench_contractions --adam`. It starts from identical
+weights and draws the same sequence of fresh points for both paths. It minimizes
+the mean square of `Lu + x · grad(u) - u + 1`, using `sigma = diag(x) F` with
+five columns in the diffusion case. Each run uses five warmup steps and the
+median of the following 15 steps with PyTorch's fused Adam on CUDA.
+
+Across three runs on the same GPU the full Laplacian ran **3.44–3.55×**
+faster per step (37.45–38.30 ms down to 10.74–10.95 ms). The five-coordinate
+Laplacian sped up by **3.59–3.85×** and the diffusion case by **7.37–7.81×**.
+The last batch losses agreed within 1e-7. These are separate runs with a
+different objective from the table above. Timings vary with system load,
+and these short runs measure step cost only.
+
+### General propagation
+
+**General case with `d <= H`.** One direction is propagated per coordinate.
+Ask for `grad=False` if you do not need the gradient and use `dims` to leave
+coordinates out. With `grad=True`, `dims` restricts the operator but the
+returned gradient still covers every input coordinate.
 
 **`d > H`.** The gradient lies in the row space of the first weight matrix, so `forward_laplacian` propagates `H` directions, from a QR factorisation, instead of `d`. This is exact and automatic. At `d = 256`, `H = 64` a training pass went from 188 to 31 ms on the CPU (512 points) and from 32.5 to 7.7 ms on the GPU (2048 points), with less than a fifth of the memory. It is used only if
 
 - the model is an `nn.Sequential` that starts with an `nn.Linear` without hooks. A wrapper such as `lambda x: net(x - 0.5)` turns it off, so shift the points instead;
-- it saves enough: `N * (d - H) * H` of at least `2^18` on the CPU and `2^22` on the GPU (`QR_MIN_SAVING`);
+- the batch has `N` points in a 2D input tensor and the first weights use float32 or float64
+- `N * (k - H) * H` reaches `2^18` on CPU or `2^22` on CUDA (`QR_MIN_SAVING`), where `k` counts the propagated coordinates (`d` for a full gradient, or the number selected by `dims` with `grad=False`)
 - all coordinates are differentiated, or `grad=False`.
 
 `LevenbergMarquardt` hooks the layers while it linearises, so there it speeds up the trial evaluations only. `forward_operator` does not use it. If the first weights lose full rank, the parameter gradient of a loss that contains `grad` is `nan`; for losses of the value and Laplacian alone only second-order gradients are.
@@ -82,6 +333,27 @@ What happens without any setting:
 - `step()` with `N < P` does not store a Jacobian above 64 MiB if its factors are much smaller. The Woodbury matrix is summed over blocks of parameters. With `N = 8192`, `P = 25081`, `float64` a step takes 272 ms and 1.1 GiB, whereas the Jacobian and solve alone took 535 ms and 3.1 GiB before (S2b).
 - `step_chunked()` forms `JᵀJ` in `float64` accuracy from `float16` products with `float32` sums on GPUs with tensor cores (an error-free splitting after Ozaki). This made it 1.5 to 2.7 times faster (S3).
 
+## Unknown PDE coefficients
+
+For a spatial coefficient expanded in a basis, store the amplitudes together,
+for example `net.coeff = nn.Parameter(x.new_zeros(64))` before creating the LM
+optimizer. The layerwise Jacobian supports up to 64 scalar entries in total
+outside the recognised layers. It computes the extra entries of `J.T @ v` in
+one backward pass. Differentiating these entries with respect to `v` yields
+the corresponding columns of `J`. Each parameter tensor is processed in groups
+of up to 16 entries, falling back to individual columns if batching fails.
+Separate scalar parameters cannot share a batch. Both the dense Jacobian and
+cached factors use this shortcut.
+
+Run `python -m benchmarks.bench_coefficients` for an inverse reaction problem
+with a float32 tanh network of widths 1, 32, 32, 1 and 512 points. The script
+alternates the order of the two methods, starting each pair from the same
+weights and damping. On an RTX 2080 with PyTorch 2.11.0+cu128, three runs
+of nine timed LM steps after two warmups gave **2.24–2.45×** with 32 entries
+and **4.97–5.18×** with 64. The initial Jacobians and paired losses matched
+exactly in these runs. The speedup depends on how much time the extra columns
+take relative to the solve.
+
 ## Large networks: `solver="cg"`
 
 `solver="cg"` solves for the step by preconditioned conjugate gradients from products `Jᵀ(J v)`. Neither `JᵀJ` nor `J Jᵀ` is formed.
@@ -117,6 +389,7 @@ In 20D the two are level from 2048 to 5120 points; in 100D conjugate gradients w
 | argument | default | advice |
 |---|---|---|
 | `cg_max_iters` | 16 | 8 to 16. With 8 a step is cheaper and less accurate. |
+| `cg_batch_chunks` | `False` | Try `True` for [many small cached CUDA chunks](#batching-matrix-free-products-on-cuda). Check memory and convergence. |
 | `cg_precond` | `"auto"` | K-FAC from `P = 4096`, otherwise none. |
 | `cg_kfac_damping` | 0.01 | relative to the damping `λ`. The preset with 8 iterations in S8 uses 1.0 and `tolerance=0.05`. |
 | `cg_kfac_refresh` | 5 | steps between two factorisations. |
@@ -137,6 +410,59 @@ In 20D the two are level from 2048 to 5120 points; in 100D conjugate gradients w
 | | 32768 | 1.53 s | 2.3 GiB |
 
 The default solver runs out of memory on both networks at any `N`. Layer inputs and cotangents of all chunks are kept up to 2 GiB or a quarter of the GPU's memory, whichever is smaller; beyond that every product evaluates the chunks again, which is much slower. If the points fit in memory use `step()`: for `float32` networks on a GPU it stores `J` itself up to 256 MiB, or a quarter of the free memory, which makes the products faster.
+
+### Batching matrix-free products on CUDA
+
+When many small chunks fit in the factor cache, try grouping them for the
+conjugate gradient iterations. Keep ordinary `forward_laplacian` inside the
+closure so LM can record the layer calls. Reuse the same points for every
+trial within a step. This example uses the interior Poisson residual only.
+
+```python
+import torch
+import fltorch as fl
+
+torch.manual_seed(123)
+net = fl.mlp([4, 64, 64, 1]).cuda().float()
+x = torch.rand(8192, 4, device="cuda", dtype=torch.float32) - 0.5
+opt = fl.LevenbergMarquardt(net, solver="cg", cg_batch_chunks=True, tolerance=1e-3)
+
+
+def chunks():
+    for z in x.split(256):
+        yield fl.forward_laplacian(net, z, grad=False).lap + 1
+
+
+info = opt.step_chunked(chunks)
+```
+
+The original chunks still determine differentiation, the initial gradient,
+scaling and preconditioning. Inside CG, each product sums the contributions
+`J_i.T @ (J_i @ v)` from the row blocks of the Jacobian. Grouping the layer
+inputs and cotangents once lets each iteration use fewer matrix products.
+The full Jacobian and normal matrix are never assembled by this optimization.
+
+Adjacent cached chunks with one matching residual block and compatible
+layer layouts can share a group, including a shorter final chunk. Each new
+group holds up to 64 MiB of factors. Extra parameter columns, incompatible
+chunks and recomputed factors keep the original path. This option applies
+to `step_chunked` on CUDA with more than one CG iteration allowed.
+
+The default is off. Larger products use more temporary memory and change
+floating-point summation order. This can change CG iterates, trial counts and
+training trajectories, especially in float32. Check convergence on your problem.
+On an RTX 2080 with 8192 points in 4D, two hidden layers of width 64, float32
+and chunks of 256, median step time fell from 862 to 253 ms. Peak additional
+PyTorch allocation rose from 52 to 98 MiB. The comparison used seven paired
+steps starting from the same weights and damping after two warmups. The median
+relative difference in loss after a step was 0.70%, with a maximum of 1.46%.
+
+Run `python -m benchmarks.bench_chunked_cg` for paired timings and loss differences,
+or append `--target` to compare independent runs to a training loss below 1e-4.
+In the independent runs, both reached the target in nine steps. Elapsed time
+fell from 9.16 s to 2.78 s, with final losses of 4.86e-5 and 5.10e-5 respectively.
+The benchmark omits boundary conditions, so these losses measure the interior
+residual alone. Check the printed loss if the script reaches its 30-step limit.
 
 ## Use the structure of the problem
 

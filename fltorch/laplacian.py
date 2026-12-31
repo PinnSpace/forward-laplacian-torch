@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .features import FourierFeatures
+from .features import FourierFeatures, Sin
 
 __all__ = [
     "Derivatives",
@@ -1217,6 +1217,138 @@ def as_complex(out):
     return out._new(z) if isinstance(out, Jet) else z
 
 
+_ACTIVATION_RULES = {nn.Tanh: _tanh, nn.Sigmoid: _sigmoid, nn.SiLU: _silu, nn.Mish: _mish, Sin: _sin}
+
+
+def _mlp_rules(model):
+    """Check the entire MLP before bypassing any module calls. First linear already checked."""
+    rules = []
+    for i, layer in enumerate(model):
+        if i == 0:
+            continue
+        if not _is_plain(layer):
+            return None
+        if i % 2 == 0:
+            if type(layer) is not nn.Linear:
+                return None
+            continue
+        fn = _ACTIVATION_RULES.get(type(layer))
+        if type(layer) is nn.GELU:
+            fn = {"none": _gelu, "tanh": _gelu_tanh}.get(layer.approximate)
+        if fn is None or (fn is _sin and layer.omega != 1):
+            return None
+        rules.append(fn)
+    return rules
+
+
+def _readout(last, f, lap, derivatives, complex_output):
+    """Apply the output layer and propagate one gradient row per output back to x."""
+    value = F.linear(f, last.weight, last.bias)
+    lap = F.linear(lap, last.weight)
+    # Keep all returned channels connected to the final bias so that differentiating
+    # the Laplacian alone still gives a zero bias gradient instead of an unused input.
+    if derivatives:
+        g = last.weight
+        for df, W in reversed(derivatives):
+            g = (df.unsqueeze(-2) * g) @ W
+        data = _jet(value, g.movedim(-1, 0), lap)
+    else:
+        data = torch.stack((value, lap))
+    if complex_output:
+        data = as_complex(data)
+    return Derivatives(data[0], data[1:-1].movedim(0, -1) if derivatives else None, data[-1])
+
+
+# Minimum number of tangent entries in the ordinary calculation to justify extra operations.
+_PAIR_MIN = {"cpu": 2**19, "cuda": 2**24}
+_DIRECTION_MIN = {"cpu": 2**17, "cuda": 2**22}
+
+
+def _short_mlp(model, x, index, grad, complex_output):
+    """Contract first-layer derivatives before expanding the gradient over coordinates."""
+    first, last = model[0], model[-1]
+    if type(last) is not nn.Linear or last.out_features > first.in_features:
+        return None
+    if len(model) == 5:
+        # The pair expansion costs N*H^2 entries. Reserve it for a wider second layer.
+        middle = model[2]
+        h = first.out_features
+        if (
+            x.ndim != 2
+            or type(middle) is not nn.Linear
+            or h > min(64, len(index))
+            or middle.out_features < 2 * h
+            or x.shape[0] < middle.out_features
+            or x.shape[0] * h * middle.out_features < _PAIR_MIN.get(x.device.type, 2**24)
+            or (grad and last.out_features > h // 2)
+            or torch.is_autocast_enabled()
+        ):
+            return None
+    rules = _mlp_rules(model)
+    if rules is None:
+        return None
+    W = first.weight
+    f, df, d2f = rules[0](F.linear(x, W, first.bias))
+    derivatives = [(df, W)] if grad else []
+    B = _columns(W, index)
+    if len(model) == 3:
+        lap = d2f * B.square().sum(1)
+    else:
+        # For a row v of the second weight, ||(v * df) B||^2 is the inner
+        # product of df outer df with (v outer v) * (B B^T), one GEMM for all rows.
+        V = middle.weight
+        gram = B @ B.mT
+        pairs = (V.unsqueeze(1) * V.unsqueeze(2) * gram).flatten(1)
+        square = F.linear((df.unsqueeze(1) * df.unsqueeze(2)).flatten(1), pairs)
+        f, slope, curvature = rules[1](F.linear(f, V, middle.bias))
+        lap = slope * F.linear(d2f * gram.diagonal(), V) + curvature * square
+        if grad:
+            derivatives.append((slope, V))
+    return _readout(last, f, lap, derivatives, complex_output)
+
+
+def _few_directions(model, x, index, complex_output, sigma=None, drift=None):
+    """Forward in the operator directions, reverse for the full spatial gradient."""
+    n, d = x.shape
+    r = len(index) if sigma is None else sigma.shape[-1]
+    if r > len(index) or x.dtype not in (torch.float32, torch.float64) or torch.is_autocast_enabled():
+        return None
+    first = _first_layer(model, nn.Linear)
+    if first is None or len(model) < 3 or len(model) % 2 == 0:
+        return None
+    last = model[-1]
+    if (
+        type(last) is not nn.Linear
+        or 4 * (r + last.out_features) > d
+        or r + last.out_features > first.out_features
+        or n * d * first.out_features < _DIRECTION_MIN.get(x.device.type, 2**22)
+    ):
+        return None
+    rules = _mlp_rules(model)
+    if rules is None:
+        return None
+    # Seed once for constant coefficients, or once per point for batched sigma.
+    # Scaling by sqrt(1/2) absorbs the diffusion coefficient into the squared norm.
+    B = _columns(first.weight, index)
+    t = B.mT if sigma is None else F.linear(sigma.mT * math.sqrt(0.5), B)
+    lap = None if drift is None else F.linear(drift[1], B)
+    derivatives = []
+    f = x
+    for i, rule in enumerate(rules):
+        layer = model[2 * i]
+        W = layer.weight
+        f, df, d2f = rule(F.linear(f, W, layer.bias))
+        if i:
+            t = F.linear(t, W)
+            lap = F.linear(lap, W)
+        curvature = d2f * t.square().sum(-2)
+        lap = curvature if lap is None else df * lap + curvature
+        if i + 1 < len(rules):
+            t = t * df.unsqueeze(1)
+        derivatives.append((df, W))
+    return _readout(last, f, lap, derivatives, complex_output)
+
+
 def forward_laplacian(
     model: Callable,
     x: Tensor,
@@ -1224,6 +1356,7 @@ def forward_laplacian(
     dims: Sequence[int] | None = None,
     grad: bool = True,
     complex_output: bool = False,
+    fused: bool = False,
 ) -> Derivatives:
     r"""Value, gradient and Laplacian of ``model`` at ``x`` in one forward pass.
 
@@ -1239,6 +1372,8 @@ def forward_laplacian(
         grad: return the gradient in all ``d`` coordinates. With ``grad=False`` only
             the directions needed for the Laplacian are propagated.
         complex_output: read output channel pairs as ``u + i v``.
+        fused: use specialized CUDA kernels for float32 sequential tanh MLPs
+            with biases, all coordinates and first-order backward only. Requires NVRTC.
 
     If ``model`` is an ``nn.Sequential`` whose first layer is an ``nn.Linear`` with fewer outputs
     than there are coordinates, large batches propagate one direction per output instead. The
@@ -1249,9 +1384,27 @@ def forward_laplacian(
     if x.ndim < 2 or not x.is_floating_point():
         raise ValueError(f"x must be a real tensor of shape (N, ..., d), got {tuple(x.shape)} {x.dtype}")
     index = _normalize_dims(dims, x.shape[-1])
+    if fused:
+        from ._fused import tanh_mlp
+
+        if len(index) != x.shape[-1]:
+            raise ValueError("fused=True requires the Laplacian over all coordinates")
+        data = tanh_mlp(model, x, grad)
+        if complex_output:
+            data = as_complex(data)
+        return Derivatives(data[0], data[1:-1].movedim(0, -1) if grad else None, data[-1])
     keep = range(x.shape[-1]) if grad else index
     active = None if len(keep) == len(index) else _as_index(index)
-    if (first := _first_layer(model, nn.Linear)) and x.ndim == 2 and (not grad or active is None):
+    first = _first_layer(model, nn.Linear)
+    if first and len(model) in (3, 5) and x.dtype in (torch.float32, torch.float64):
+        result = _short_mlp(model, x, index, grad, complex_output)
+        if result is not None:
+            return result
+    if first and active is not None and x.ndim == 2:
+        result = _few_directions(model, x, index, complex_output)
+        if result is not None:
+            return result
+    if first and x.ndim == 2 and (not grad or active is None):
         # The gradient lies in the row space of the first weight matrix. If that matrix is wide,
         # derivatives along an orthonormal basis of this space, the columns of Q, are enough.
         W = _columns(first.weight, keep)
@@ -1287,7 +1440,9 @@ def forward_operator(
             one. A 2-D tensor of shape ``(k, k)`` is always read as a full matrix. ``A``
             may be indefinite; only its symmetric part matters.
         sigma: factor ``(k, r)`` or ``(N, k, r)`` with ``A = sigma sigma^T``, instead of
-            ``A``. With ``grad=False`` only ``r`` directions are propagated.
+            ``A``. With ``grad=False`` only ``r`` directions are propagated. For large
+            plain MLPs with few outputs and small ``r``, ``grad=True`` can also use
+            these directions and compute the full gradient by the reverse chain rule.
         drift: ``b``, shape ``(k,)`` or ``(N, k)``.
         dims: coordinates the operator acts on; default all.
         grad, complex_output: as in :func:`forward_laplacian`.
@@ -1316,6 +1471,9 @@ def forward_operator(
             points = 1 if coeff.ndim == 2 else n
             along = (coeff * math.sqrt(0.5)).movedim(-1, 0).reshape(coeff.shape[-1], points, k)
             return _propagate(model, x, index, _Metric(), False, complex_output, along, drift)
+        result = _few_directions(model, x, index, complex_output, coeff, drift)
+        if result is not None:
+            return result
         coeff = coeff @ coeff.mT
 
     if coeff.shape in ((k, k), (n, k, k)):
@@ -1342,6 +1500,30 @@ def _propagate(model, x, keep, metric, grad, complex_output, along=None, drift=N
     skip = 1
     if first := _first_layer(model, nn.Linear):
         z = F.linear(x, first.weight, first.bias)
+        W = first.weight
+        h = W.shape[0]
+        # For a constant form M, differentiate in z = Wx+b with form W M W^T.
+        # This also handles a partial Laplacian when the full gradient is needed.
+        dense = metric.matrix is not None and metric.matrix.ndim == 2
+        partial = metric.plain and metric.index is not None and x.device.type == "cpu"
+        if (
+            (dense or partial)
+            and x.ndim == 2
+            and len(keep) >= 2 * h
+            and x.shape[0] * (len(keep) - h) * h >= QR_MIN_SAVING.get(x.device.type, 2**22)
+            and z.dtype == W.dtype
+            and W.dtype in (torch.float32, torch.float64)
+        ):
+            if isinstance(metric.index, slice):
+                B = W[:, metric.index]
+            else:
+                B = _columns(W, keep if metric.index is None else metric.index)
+            form = (B @ metric.matrix if dense else B) @ B.mT
+            lap = None if drift is None else F.linear(drift[1], _columns(W, drift[0]))
+            basis = torch.eye(h, device=x.device, dtype=x.dtype).unsqueeze(1)
+            out = _run(model, _jet(z, basis, lap), _Metric(matrix=form), complex_output, skip=1)
+            g = out.tangents.movedim(0, -1) @ W.to(out.dtype) if grad else None
+            return Derivatives(out.value, g, out.lap)
         jet = _jet(z, *_seed(x, first.weight, keep, along, drift))
     elif drift is None and metric.plain and (first := _first_layer(model, FourierFeatures)):
         phase = F.linear(x, first.B)

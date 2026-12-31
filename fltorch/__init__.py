@@ -1,5 +1,6 @@
 """Forward-mode Laplacians and damped Gauss-Newton optimisation for PyTorch."""
 
+from .cuda import capture_laplacian
 from .features import (
     AffineModel,
     BoundaryLayerFeatures,
@@ -42,6 +43,7 @@ __all__ = [
     "WindowResult",
     "as_complex",
     "balance_blocks",
+    "capture_laplacian",
     "fit_sequential",
     "forward_laplacian",
     "forward_operator",

@@ -18,7 +18,8 @@ Or directly from GitHub:
 pip install git+https://github.com/PinnSpace/forward-laplacian-torch
 ```
 
-What to change when a problem is too large, too slow or does not converge is in the [tuning guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md).
+See [Choosing a faster setup](#choosing-a-faster-setup) for the performance options
+and the [tuning guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md) for memory, accuracy and convergence.
 
 The only dependency is PyTorch. Developed and tested with Python 3.13 and PyTorch 2.11, on CPU and CUDA.
 
@@ -68,7 +69,7 @@ u_t = du[..., 2]
 
 # Fokker-Planck / Black-Scholes type operators; coefficients constant or per point
 fl.forward_operator(net, x, A=A, drift=b)  # A: diagonal or full
-fl.forward_operator(net, x, sigma=S, grad=False)  # A = S S^T, propagates rank(S) directions
+fl.forward_operator(net, x, sigma=S, grad=False)  # A = S S^T, one direction per column of S
 
 # Schrödinger: channels (u, v) read as psi = u + iv
 psi, dpsi, lap = fl.forward_laplacian(net, x, dims=[0, 1], complex_output=True)
@@ -86,9 +87,28 @@ Supported operations:
 
 Skip connections, products of networks, attention and networks shared between particles therefore work. Anything else raises `NotImplementedError`; add your own function with `jet.apply(f, df, d2f)`.
 
-If the input is wider than the first layer, `forward_laplacian` propagates only as many directions as that layer has outputs. This is exact and automatic for an `nn.Sequential` and large batches.
-
 Helper modules: `mlp`, `ModifiedMLP` (gated), `RWFLinear` (random weight factorisation), `AffineModel` (inputs and outputs in units of order one), `PairFeatures` (exchange and parity symmetry), `FourierTimeEmbedding` (exactly periodic in time), `FourierFeatures`, `BoundaryLayerFeatures` (exponential profiles at the walls) and `BoxEnvelope` (exact zero Dirichlet values).
+
+## Choosing a faster setup
+
+Pass the model directly to `forward_laplacian` or `forward_operator`. A plain
+`nn.Sequential` lets fltorch recognise [short MLPs and wide inputs](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#input-dimension)
+automatically. Use `grad=False` when the residual only needs the value and
+Laplacian. You can still backpropagate through both. When you need the full
+gradient, pass a low-rank factor as `sigma=S` or select the Laplacian coordinates
+with `dims`. On eligible MLPs, fltorch [computes the full gradient separately](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#mlp-contractions)
+and propagates only the directions needed by the operator.
+
+| Workload | First option to try | Main constraint |
+|---|---|---|
+| Repeated CUDA evaluation or Adam steps | [Capture once](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#cuda-graphs) with `run = fl.capture_laplacian(net, x)`, then call `run(x)` | Fixed shape and mode. Finish backward before the next call. |
+| NVIDIA GPU, float32 tanh MLP | [Fused kernels](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#fused-cuda-kernels) with `fused=True` on `forward_laplacian` or `capture_laplacian` | All 1–32 coordinates, biased linear layers, NVRTC |
+| CUDA LM with many small chunks | [Batch CG products](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#batching-matrix-free-products-on-cuda) with `solver="cg", cg_batch_chunks=True` and `step_chunked` | Uses extra memory and can change rounding |
+
+Capture and fusion work together for first-order training. For Levenberg–Marquardt
+(LM), keep ordinary `forward_laplacian` inside the residual so layer hooks can
+record the Jacobian factors. See [measured timings and commands](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#benchmark-your-setup)
+to compare these options on your hardware.
 
 ## Optimiser
 
@@ -100,7 +120,7 @@ Helper modules: `mlp`, `ModifiedMLP` (gated), `RWFLinear` (random weight factori
 
 whichever system is smaller (`solver="auto"`). For large networks, `solver="cg"` needs neither matrix.
 
-- The Jacobian takes one backward pass per residual component, not per point. This requires that residual row `n` depends only on point `n` and that the parameters belong to `nn.Linear`, `RWFLinear`, `LayerNorm`, `RMSNorm` or convolution layers, which may be applied to several particles or pairs per point. Up to 64 other parameters, such as unknown PDE coefficients, are handled with two extra backward passes each. The first step checks it against autograd; if it fails, a slower general Jacobian is used and a warning is issued.
+- The layerwise Jacobian differentiates residual components across all points together. This requires that residual row `n` depends only on point `n` and that the parameters belong to `nn.Linear`, `RWFLinear`, `LayerNorm`, `RMSNorm` or convolution layers, which may be applied to several particles or pairs per point. Up to 64 additional scalar entries are supported. For [unknown PDE coefficients](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#unknown-pde-coefficients), group related entries in one `nn.Parameter` so fltorch can compute up to 16 Jacobian columns per pass. The first step checks the Jacobian against autograd. If the check fails, fltorch warns and uses the slower general Jacobian.
 - The closure is re-evaluated at trial parameters. Resample points between steps, not inside the closure.
 - Monotone decrease holds on the current points. It is not a guarantee about generalisation error.
 - With fewer residuals than parameters, `step()` does not store a Jacobian above 64 MiB if its factors are much smaller. `J D⁻¹ Jᵀ` is then summed over blocks of parameters, and for layers without derivative channels, as in boundary terms, it is a product of two small kernels.
@@ -175,7 +195,12 @@ The `P × P` and Woodbury steps are required to agree to the same tolerance at m
 
 ## Benchmarks
 
-Intel i7-9700K (8 threads), NVIDIA RTX 2080 8 GB, Windows 11, Python 3.13.5, PyTorch 2.11.0+cu128. All numbers are measured by [`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py). Raw data and the remaining tables are in [`benchmarks/results/tables.md`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md). The convergence runs were measured with version 0.1.1, without the mixed-precision solver; everything else with the current code.
+The baseline tables below use an Intel i7-9700K (8 threads), NVIDIA RTX 2080
+8 GB, Windows 11, Python 3.13.5 and PyTorch 2.11.0+cu128. See
+[`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py) and [the recorded tables](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md).
+The convergence runs used version 0.1.1 without the mixed-precision solver.
+The [CUDA comparisons](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#benchmark-your-setup) separately measure
+graph replay, fused kernels and batched CG products.
 
 ### Laplacian
 
@@ -273,10 +298,10 @@ The jumps in the Schrödinger curves mark the start of a new time window. Adam i
 - Not every problem can be trained directly. Allen-Cahn with `ε = 0.0025` ends in a wrong solution (error 0.96); continuation in `ε` with `fit_sequential` solves it on 3 of 3 seeds.
 - K-FAC with `scaling="marquardt"` or `"marquardt_decay"` can train much worse than with `"identity"`.
 - `AffineModel.from_data` depends on the sample: its worst seed had an error of 9.9e-4, against 6.8e-4 with known scales.
-- If the input is wider than the first layer and that layer's weights lose full rank, parameter gradients of a loss that contains `grad` are `nan`, and so are second-order gradients of a loss of the value or Laplacian. Pass `lambda x: net(x)` to avoid this.
+- When the [QR shortcut](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#input-dimension) is active and the first weights lose full rank, parameter gradients of a loss that contains `grad` are `nan`, and so are second-order gradients of a loss of the value or Laplacian. Pass `lambda x: net(x)` to avoid this.
 - More than 64 trainable parameters outside the layers listed above, such as those of `BatchNorm`, require the slower general Jacobian.
 - In `float32`, parameters without any effect, such as a common shift of the biases before a `LayerNorm` or the bias of attention keys, have Jacobian columns of up to about 1e-7 relative to the largest instead of zero.
-- `torch.func.jvp` and `jacfwd` cannot differentiate through the elementwise rules; reverse mode can, to any order.
+- `torch.func.jvp` and `jacfwd` cannot differentiate through the elementwise rules. For higher-order reverse mode use ordinary execution. Graph replay and fused CUDA kernels support one backward pass through the returned derivatives.
 
 ## Development
 

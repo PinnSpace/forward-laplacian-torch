@@ -62,6 +62,7 @@ SINGLE_BYTES = 256 * 2**20  # the same for a float32 copy inside the solver for 
 # Factors of J above this size, or a quarter of the GPU's memory, are not kept by
 # step_chunked(solver="cg") but computed again for every product.
 CHUNK_BYTES = 2**31
+CG_BATCH_BYTES = 64 * 2**20  # maximum factor storage per group of CUDA chunks
 # step(solver="cg") stores a float32 J on the GPU for its products if it has at least DENSE_ENTRIES
 # entries, takes at most DENSE_BYTES and a quarter of the free memory, and enough products follow.
 DENSE_BYTES = 256 * 2**20
@@ -1403,6 +1404,8 @@ class LevenbergMarquardt:
             is the reduction of the preconditioned residual; 0 adapts it to the progress of the
             gradient (Eisenstat and Walker, 1996), and the network's precision is used for ``J``.
         cg_max_iters: most iterations of conjugate gradients per solve.
+        cg_batch_chunks: group compatible CUDA chunks for repeated matrix-free CG products.
+            This changes the floating-point reduction order and can change the CG iterates.
         cg_precond: ``"kfac"`` (Kronecker factors of the linear layers), ``"nystrom"`` (randomised
             low-rank approximation), ``"none"`` (``D`` only), or ``"auto"``: K-FAC from 4096
             parameters if there are linear layers it applies to.
@@ -1439,6 +1442,7 @@ class LevenbergMarquardt:
         mixed_precision: bool | None = None,
         tolerance: float = 0.0,
         cg_max_iters: int = 16,
+        cg_batch_chunks: bool = False,
         cg_precond: str = "auto",
         cg_kfac_damping: float = 0.01,
         cg_kfac_refresh: int = 5,
@@ -1497,6 +1501,7 @@ class LevenbergMarquardt:
         self.damping = damping  # "auto" until the first step
         self._auto_damping = damping == "auto"
         self.cg_max_iters, self.cg_precond, self.cg_nystrom_rank = cg_max_iters, cg_precond, cg_nystrom_rank
+        self.cg_batch_chunks = cg_batch_chunks
         self.cg_kfac_damping, self.cg_kfac_refresh = cg_kfac_damping, cg_kfac_refresh
         self.trust_radius = trust_radius
         self.scaling_decay, self.scaling_floor = scaling_decay, scaling_floor
@@ -2060,7 +2065,7 @@ class LevenbergMarquardt:
             if self.solver == "cg":
                 kept = self._accumulate(residual_chunks, lambda: _KeptChunks(dtype, None), factors=True)
                 J = self._chunked_operator(kept, residual_chunks)
-                system, loss = self._krylov(J, torch.cat(kept.r), self._mean(kept.squares))
+                system, loss = self._krylov(J, torch.cat(kept.r), self._mean(kept.squares), self._batch_cg)
             else:
                 sums = self._accumulate(residual_chunks, lambda: _NormalSums(P, dtype, None))
                 G, g, loss = sums.G.lower(), sums.g, self._mean(sums.squares)
@@ -2077,10 +2082,17 @@ class LevenbergMarquardt:
             self._restore(snap, full=True)
             raise
 
+    def _batch_cg(self, J: TapeOperator) -> TapeOperator:
+        if self.cg_batch_chunks and J.device.type == "cuda" and self.cg_max_iters > 1:
+            return J.batch_chunks(CG_BATCH_BYTES)
+        return J
+
     def _chunked_operator(self, kept: _KeptChunks, chunks: Callable[[], Iterable[Any]]) -> TapeOperator:
         """The Jacobian over all chunks at the current parameters, which may change afterwards."""
         if kept.parts is not None:
-            return TapeOperator(kept.parts, self.solve_dtype)
+            J = TapeOperator(kept.parts, self.solve_dtype)
+            kept.parts = None  # hand ownership to J so batches can release the original factors
+            return J
         base, counts = self._read(), dict(self._counts)
 
         def source(call: Callable[[Any], None]) -> None:

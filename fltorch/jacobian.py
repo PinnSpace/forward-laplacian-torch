@@ -35,6 +35,7 @@ __all__ = [
 
 
 MAX_EXTRA = 64  # parameters outside the layers of LinearTape, such as unknown PDE coefficients
+EXTRA_BATCH = 16  # columns per batched differentiation of J^T v
 MAX_BATCH = 8  # residual components per backward pass; its memory grows with their number
 
 
@@ -406,7 +407,7 @@ class LinearTape:
         ]
 
     def _fill_extra(self, J: Tensor, r: Tensor, offsets: dict[int, int]) -> None:
-        """Columns of the few parameters outside linear layers, two backward passes for each.
+        """Columns of the few parameters outside linear layers, in small batches.
 
         ``g(v) = J^T v`` is linear in ``v``, so the gradient of one of its entries in ``v`` is
         a column of ``J``. This assumes nothing about how the parameter enters.
@@ -418,10 +419,25 @@ class LinearTape:
         for p, g in zip(self.uncovered, grads, strict=True):
             if g is None or not g.requires_grad:  # zero for every v
                 continue
-            for i, entry in enumerate(g.reshape(-1)):
+            flat = g.reshape(-1)
+            start = offsets[id(p)]
+            if flat.numel() > 1 and EXTRA_BATCH > 1:
+                seeds = torch.eye(flat.numel(), device=g.device, dtype=g.dtype)
+                try:
+                    for i in range(0, flat.numel(), EXTRA_BATCH):
+                        batch = seeds[i : i + EXTRA_BATCH]
+                        columns = torch.autograd.grad(
+                            flat, v, batch, retain_graph=True, allow_unused=True, is_grads_batched=True
+                        )[0]
+                        if columns is not None:
+                            J[:, start + i : start + i + len(batch)] = columns.mT
+                    continue
+                except RuntimeError:  # Some backward rules do not support vmap.
+                    pass
+            for i, entry in enumerate(flat):
                 column = torch.autograd.grad(entry, v, retain_graph=True, allow_unused=True)[0]
                 if column is not None:
-                    J[:, offsets[id(p)] + i] = column
+                    J[:, start + i] = column
 
     def _fill(self, part: Tensor, deltas: Sequence[Tensor | None]) -> None:
         """Set ``part``, shape ``(N, columns, P)``, from the result of :meth:`_cotangents`."""
@@ -532,6 +548,33 @@ class CotangentCache:
         for call in calls:
             for key in call.keys:
                 self.uses.setdefault(key, []).append(call)
+
+    def _batch_layout(self):
+        """Signature for stacking single-block chunks without permuting residual rows."""
+        if self.extra is not None or not self.calls or not self.num_rows:
+            return None
+        layout = []
+        for c in self.calls:
+            if len(c.parts) != 1:
+                return None
+            start, delta = c.parts[0]
+            if start or delta.shape[0] * delta.shape[1] != self.num_rows:
+                return None
+            layout.append((c.weight, c.bias, c.values, c.is_jet, c.x.shape[1:], delta.shape[1:]))
+        return self.device, self.dtype, self.labels, self.offsets, layout
+
+    @staticmethod
+    def _stack_rows(parts: list[CotangentCache]) -> CotangentCache:
+        """Join compatible factors along the point axis. No Jacobian entries are formed."""
+        calls = []
+        for group in zip(*(part.calls for part in parts), strict=True):
+            x = torch.cat([c.x for c in group])
+            delta = torch.cat([c.parts[0][1] for c in group])
+            calls.append(group[0]._replace(x=x, parts=[(0, delta)]))
+        joined = copy.copy(parts[0])
+        joined.num_rows = sum(part.num_rows for part in parts)
+        joined._set(calls, None, joined.dtype)
+        return joined
 
     def vjp(self, z: Tensor) -> Tensor:
         """``J^T z``."""
@@ -723,6 +766,38 @@ class TapeOperator:
     """
 
     TILE_BYTES = 2**26
+
+    def batch_chunks(self, max_bytes: int) -> TapeOperator:
+        """Group adjacent factors for repeated CG products, freeing each old group in turn.
+
+        For J stacked vertically from J_i, J^T J v is the sum of J_i^T (J_i v).
+        Stacking the factors once lets each layer compute these products with a
+        single pair of matrix multiplications per group, even for uneven chunks.
+        """
+        if self.source is not None or len(self.parts) < 2:
+            return self
+        start = 0
+        while start < len(self.parts):
+            first = self.parts[start]
+            stop = start + 1
+            if isinstance(first, CotangentCache) and (layout := first._batch_layout()) is not None:
+                size = first.num_bytes
+                while stop < len(self.parts):
+                    part = self.parts[stop]
+                    if not isinstance(part, CotangentCache) or size + part.num_bytes > max_bytes:
+                        break
+                    if part._batch_layout() != layout:
+                        break
+                    size += part.num_bytes
+                    stop += 1
+            if stop > start + 1:
+                try:
+                    joined = CotangentCache._stack_rows(self.parts[start:stop])
+                except torch.OutOfMemoryError:
+                    break
+                self.parts[start:stop] = [joined]
+            start += 1
+        return self
 
     def __init__(
         self,

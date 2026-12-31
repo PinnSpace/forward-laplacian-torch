@@ -493,6 +493,116 @@ def test_wide_first_layer(kwargs, always_qr, device):
     assert always_qr == [(32, len(kwargs.get("dims", range(128))))]
 
 
+@pytest.mark.parametrize("activation", [*ACTIVATIONS, "mish", nn.Sigmoid(), nn.GELU("tanh")])
+@pytest.mark.parametrize("grad", [True, False])
+def test_shallow_contraction(activation, grad, device):
+    net = fl.mlp([8, 13, 4], activation).to(device)
+    x = torch.randn(5, 2, 8, device=device, requires_grad=True)
+    _same_derivatives(net, x, [x, *net.parameters()], dims=[5, 1, 3], grad=grad, complex_output=True)
+
+
+@pytest.fixture
+def contractions(monkeypatch):
+    """Force the size cutoffs and check which calls actually take a shortcut."""
+    calls = []
+    readout = fltorch.laplacian._readout
+
+    def record(last, f, lap, derivatives, complex_output):
+        calls.append(len(derivatives))
+        return readout(last, f, lap, derivatives, complex_output)
+
+    monkeypatch.setattr(fltorch.laplacian, "_readout", record)
+    for name in ("_PAIR_MIN", "_DIRECTION_MIN"):
+        monkeypatch.setattr(fltorch.laplacian, name, {"cpu": 0, "cuda": 0})
+    return calls
+
+
+@pytest.mark.parametrize("grad", [True, False])
+@pytest.mark.parametrize("dims", [None, [8, 3, 5, 1]])
+def test_two_hidden_contraction(contractions, grad, dims, device):
+    net = fl.mlp([9, 4, 8, 2], "silu").to(device)
+    net[3] = nn.Tanh()
+    with torch.no_grad():
+        net[0].weight[1].copy_(net[0].weight[0])
+    x = torch.randn(10, 9, device=device, requires_grad=True)
+    _same_derivatives(net, x, [x, *net.parameters()], dims=dims, grad=grad, complex_output=True)
+    assert contractions == [2 if grad else 0]
+
+
+@pytest.mark.parametrize("kind", ["partial", "constant", "per_point"])
+def test_few_directions_full_gradient(contractions, kind, device):
+    net = fl.mlp([20, 7, 9, 6, 2], "sin").to(device)
+    net[3] = nn.Sigmoid()
+    x = torch.randn(5, 20, device=device, requires_grad=True)
+    inputs = [x, *net.parameters()]
+    if kind == "partial":
+        _same_derivatives(net, x, inputs, dims=[9, 3, 7], complex_output=True)
+    else:
+        batch = (5,) if kind == "per_point" else ()
+        sigma = torch.randn(*batch, 6, 2, device=device, requires_grad=True)
+        b = torch.randn(*batch, 6, device=device, requires_grad=True)
+        _same_derivatives(
+            net,
+            x,
+            [*inputs, sigma, b],
+            propagate=fl.forward_operator,
+            sigma=sigma,
+            drift=b,
+            dims=[9, 3, 7, 1, 5, 4],
+            complex_output=True,
+        )
+    assert contractions == [3]
+
+
+def test_contractions_respect_hooks(contractions):
+    net = fl.mlp([20, 4, 8, 1])
+    x = torch.randn(10, 20)
+    seen = []
+    with net[3].register_forward_hook(lambda *args: seen.append(True)):
+        fl.forward_laplacian(net, x)
+        fl.forward_laplacian(net, x, dims=[3])
+        fl.forward_operator(net, x, sigma=torch.randn(20, 2))
+    assert seen == [True] * 3
+    assert not contractions
+
+
+@pytest.mark.parametrize("grad", [True, False])
+def test_projected_operator(monkeypatch, device, grad):
+    monkeypatch.setattr(fltorch.laplacian, "QR_MIN_SAVING", {"cpu": 0, "cuda": 0})
+    net = fl.mlp([18, 4, 6, 2]).to(device)
+    with torch.no_grad():
+        net[0].weight[1].zero_()
+    x = torch.randn(5, 18, device=device, requires_grad=True)
+    A = torch.randn(9, 9, device=device, requires_grad=True)
+    drift = torch.randn(5, 9, device=device, requires_grad=True)
+    _same_derivatives(
+        net,
+        x,
+        [x, A, drift, *net.parameters()],
+        propagate=fl.forward_operator,
+        A=A,
+        drift=drift,
+        dims=range(17, 0, -2),
+        grad=grad,
+        complex_output=True,
+    )
+
+
+@pytest.mark.parametrize("grad", [True, False])
+def test_shallow_laplacian_bias_gradient(grad):
+    net = fl.mlp([3, 8, 1])
+    lap = fl.forward_laplacian(net, torch.randn(5, 3), grad=grad).lap
+    (bias_grad,) = torch.autograd.grad(lap.sum(), net[-1].bias)
+    assert torch.equal(bias_grad, torch.zeros_like(bias_grad))
+
+
+def test_projected_partial_laplacian(monkeypatch):
+    monkeypatch.setattr(fltorch.laplacian, "QR_MIN_SAVING", {"cpu": 0})
+    net = fl.mlp([18, 4, 6, 2])
+    x = torch.randn(5, 18, requires_grad=True)
+    _same_derivatives(net, x, [x, *net.parameters()], dims=[7, 4, 1])
+
+
 def test_wide_first_layer_matches_torch_func(always_qr, device):
     net, x = fl.mlp([20, 6, 6, 2]).to(device), torch.randn(5, 20, device=device)
     f, g, h = func_derivatives(net, x)
