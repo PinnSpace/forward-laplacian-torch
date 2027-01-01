@@ -38,6 +38,9 @@ version = { attr = "fltorch.__version__" }
 [tool.setuptools.package-data]
 fltorch = ["py.typed"]
 
+[tool.setuptools.data-files]
+"share/forward-laplacian-torch" = ["AGENTS.md", "TUNING_GUIDE.md", "LIMITATIONS.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"

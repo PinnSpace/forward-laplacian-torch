@@ -4,9 +4,9 @@
     python benchmarks/bench.py lm-step       # P x P against Woodbury step time
     python benchmarks/bench.py chunked       # step against step_chunked, time and memory
     python benchmarks/bench.py convergence   # Levenberg-Marquardt against Adam
-    python benchmarks/bench.py report        # tables and figures from results/
+    python benchmarks/bench.py report        # tables and figures from archive/legacy/
 
-Each measuring command writes ``results/<name>.json`` with raw numbers and a description
+Each measuring command writes ``archive/legacy/<name>.json`` with raw numbers and a description
 of the machine, including its load just before the run. Run them on an idle machine.
 """
 
@@ -26,7 +26,7 @@ import torch
 from torch import nn
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results"
+RESULTS = ROOT / "archive" / "legacy"
 sys.path[:0] = [str(ROOT.parent), str(ROOT.parent / "examples")]
 
 import helmholtz_4d  # noqa: E402
@@ -95,7 +95,7 @@ def environment() -> dict:
 
 
 def save(name: str, env: dict, rows) -> None:
-    RESULTS.mkdir(exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
     text = json.dumps({"environment": env, "rows": rows}, indent=1)
     (RESULTS / f"{name}.json").write_text(text + "\n", encoding="utf-8")
 

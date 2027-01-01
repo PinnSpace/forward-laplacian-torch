@@ -1,0 +1,81 @@
+{
+  "environment": {
+    "python": "3.13.5",
+    "torch": "2.11.0+cu128",
+    "os": "Windows 11",
+    "cpu": "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz",
+    "threads": 8,
+    "date": "2027-01-01",
+    "cpu_load_percent": 7.5,
+    "gpu": "NVIDIA GeForce RTX 2080",
+    "cuda": "12.8",
+    "gpu_load_percent": 9.0,
+    "gpu_memory_used_mib": 1087.0
+  },
+  "rows": [
+    {
+      "case": "S8",
+      "name": "d=100 LM fixed points, 5 s",
+      "device": "cuda",
+      "dtype": "float32",
+      "d": 100,
+      "points": 2048,
+      "test_seed": 1000000000,
+      "status": "ok",
+      "steps": 44,
+      "budget_s": 5.0,
+      "final_damping": 1103464.2853222047,
+      "rel_l2": 0.634941577911377,
+      "loss_on_fixed_points": 1.3317275274617006e-12,
+      "wall_s": 5.176
+    },
+    {
+      "case": "S8",
+      "name": "d=100 LM fresh points, 5 s",
+      "device": "cuda",
+      "dtype": "float32",
+      "d": 100,
+      "points": 2048,
+      "test_seed": 1000000000,
+      "status": "ok",
+      "steps": 66,
+      "budget_s": 5.0,
+      "final_damping": 0.005968479003599504,
+      "rel_l2": 0.06730564683675766,
+      "loss_on_fixed_points": 0.01969146158080548,
+      "wall_s": 5.04
+    },
+    {
+      "case": "S8",
+      "name": "d=100 Adam fixed points, 5 s",
+      "device": "cuda",
+      "dtype": "float32",
+      "d": 100,
+      "points": 2048,
+      "test_seed": 1000000000,
+      "status": "ok",
+      "steps": 550,
+      "budget_s": 5.0,
+      "lr": 0.001,
+      "rel_l2": 0.5385261178016663,
+      "loss_on_fixed_points": 0.6982889771461487,
+      "wall_s": 5.954
+    },
+    {
+      "case": "S8",
+      "name": "d=100 Adam fresh points, 5 s",
+      "device": "cuda",
+      "dtype": "float32",
+      "d": 100,
+      "points": 2048,
+      "test_seed": 1000000000,
+      "status": "ok",
+      "steps": 550,
+      "budget_s": 5.0,
+      "lr": 0.001,
+      "rel_l2": 0.4650387167930603,
+      "loss_on_fixed_points": 1.5474041104316711,
+      "wall_s": 5.02
+    }
+  ]
+}

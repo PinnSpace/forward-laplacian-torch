@@ -4,8 +4,8 @@ What to change when the defaults are too slow, run out of memory or do not conve
 
 `N` counts residuals, `P` parameters, `d` input coordinates and `H` first-layer outputs.
 The [benchmark commands](#benchmark-your-setup) cover the new performance options.
-Earlier results come from [the stress tests](benchmarks/results/ml_stress_after.json)
-(S1 to S11 of [`ml_stress.py`](benchmarks/ml_stress.py)) and [the baseline tables](benchmarks/results/tables.md)
+Earlier results come from [the stress tests](benchmarks/archive/legacy/ml_stress_after.json)
+(S1 to S11 of [`ml_stress.py`](benchmarks/ml_stress.py)) and [the baseline tables](benchmarks/archive/legacy/tables.md)
 on an i7-9700K and an RTX 2080 with 8 GB. A dagger (†) marks shorter runs on the same
 machine outside those files. Results use one seed unless stated otherwise.
 
@@ -27,6 +27,11 @@ machine outside those files. Results use one seed unless stated otherwise.
 | stuck in a wrong solution | continuation with `fit_sequential` |
 
 ## Benchmark your setup
+
+For a version comparison, see the [benchmark audit](benchmarks/archive/audit/audit.md)
+and its [reproduction commands](benchmarks/archive/audit/audit.md#reproduce).
+Separate automatic changes from options such as fusion and CUDA graphs.
+Compare replay against replay when the alternative also supports capture.
 
 Run from the repository root. Use `python -m pip install -e ".[dev,bench]"` to
 install the checkout. Check `python -c "import fltorch; print(fltorch.__file__)"`
@@ -307,7 +312,7 @@ A factor of full rank, such as a Cholesky factor, saves nothing.
 
 ## Collocation points
 
-**Fixed points are overfitted in high dimension.** With `P > N` a step can fit every point exactly and be wrong everywhere else. S8 after five seconds, 2048 points:
+**Fixed points can be overfitted in high dimension.** With `P > N` a step can fit every point exactly and be wrong everywhere else. S8 after five seconds, 2048 points:
 
 | problem | points | loss on the fixed points | relative error |
 |---|---|---:|---:|
@@ -315,6 +320,9 @@ A factor of full rank, such as a Cholesky factor, saves nothing.
 | | fresh at every step | 1.6e-5 | **1.7e-3** |
 | 100D Poisson | fixed | 1.3e-12 | 0.66 |
 | | fresh at every step | 1.7e-3 | **2.0e-2** |
+
+These historical S8 runs used test seed 1, also used for the first fresh training
+batch. New S8 runs use a disjoint test seed. See [limitations and Adam controls](LIMITATIONS.md#sampling-and-generalisation).
 
 With centered inputs, `solver="cg"` and 15 seconds the 100D error falls to 4.9e-5. A small training loss means nothing here: always test on points that were not trained on.
 

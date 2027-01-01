@@ -6,6 +6,101 @@ Second-order PDE operators and second-order optimisation for small PyTorch netwo
 - **Levenberg–Marquardt / damped Gauss–Newton.** Exact `P × P`, Woodbury `N × N` or matrix-free conjugate gradients, with adaptive damping. A step that does not lower the loss is undone.
 - **Real and complex fields.** Two output channels are read as `ψ = u + iv`, for example for the time-dependent Schrödinger equation.
 
+[Install](#installation) | [Example](#example) | [Benchmarks](#benchmarks) | [Benchmark code and results](benchmarks/README.md) | [Tuning guide](TUNING_GUIDE.md)
+
+> [!IMPORTANT]
+> **Read the [tuning guide](TUNING_GUIDE.md#where-to-start) before benchmarking your own PDE.**
+> For coding agents, ask them to run `python -m fltorch.guide` before choosing a solver.
+> Start with your parameter count, number of residuals and target accuracy.
+> The guide explains when to change precision, switch solvers or split a long time interval into windows.
+
+## Independent verification
+
+After installing the [benchmark dependencies](benchmarks/README.md#independent-reproduction),
+run these commands from the repository root.
+
+```bash
+python reproduce.py --check
+python reproduce.py
+```
+
+The first command checks seven analytic solutions and derivative agreement on CPU
+and validates both saved datasets. The second runs the four main CUDA comparisons
+and writes new Markdown and JSON under `reproductions/`. Use `--suite domains` for
+quantum mechanics, finance and fluid dynamics, or `--suite all` for both suites.
+
+**Check the sampling regime.** In the [100D Poisson stress test](LIMITATIONS.md#sampling-and-generalisation),
+LM on fixed points lost to Adam despite a training loss near 1e-12.
+Read the [limitations](LIMITATIONS.md), [tuning guide](TUNING_GUIDE.md#collocation-points)
+and [agent instructions](AGENTS.md) before interpreting a timing claim.
+
+## Benchmarks
+
+[Browse all experiments, source code and raw results](benchmarks/README.md)
+
+How accurately can a small physics-informed neural network solve a PDE in three seconds?
+We trained the same FP64 network from the same weights on the same points with two methods.
+
+- **PyTorch** computes spatial derivatives with nested autograd, trains with fused Adam and finishes with L-BFGS using Strong Wolfe line search. CUDA graphs replay the loss and backward pass.
+- **fltorch** computes derivatives with the Forward Laplacian and trains with the default Levenberg–Marquardt (LM) solver.
+
+Adam followed by L-BFGS is a common [PINN benchmark](https://proceedings.mlr.press/v235/rathore24a.html).
+This comparison changes both the derivative implementation and the optimiser.
+[Separate derivative timings](benchmarks/archive/audit/audit.md#laplacian-and-parameter-gradients) isolate the cost of differentiation.
+
+![Median relative field error and ranges across three seeds for both training methods](benchmarks/results/matched.png)
+
+### Fixed training points on an RTX 2080
+
+We followed the [small-network recommendations](TUNING_GUIDE.md#where-to-start)
+by using FP64 and default LM settings. For the inverse problem we grouped both
+[unknown coefficients](TUNING_GUIDE.md#unknown-pde-coefficients) in one parameter tensor.
+Only the PyTorch baseline used CUDA graph replay. Both methods kept the same
+1,024 interior points throughout training, with no resampling or time windows.
+
+Each cell gives **median relative L² error as a percentage** on 8,192 unseen points and median training time in parentheses.
+Lower is better. The inverse problem scores velocity alone. Each method finishes its current step or block at the deadline.
+
+<!-- matched:start -->
+| Problem | Adam then L-BFGS | fltorch LM | Adam rate | Switch at |
+|---|---:|---:|---:|---:|
+| Viscous Burgers (1D) | 0.023% (3.01 s) | 5.27e-05% (3.01 s) | 0.01 | 20% |
+| Free Schrödinger (1D) | 37.3% (3.05 s) | 0.0287% (3.01 s) | 0.01 | 50% |
+| Poisson (8D) | 2.51% (3.10 s) | 0.209% (3.01 s) | 0.01 | 20% |
+| Inverse Navier–Stokes (2D) | 2.02% (3.09 s) | 0.0124% (3.01 s) | 0.01 | 20% |
+
+LM had lower field error in **12 of 12 paired runs**.
+
+**Inverse Navier-Stokes.** With 256 noise-free velocity measurements and no pressure data,
+both methods fitted the velocity, pressure and two unknown coefficients together.
+The table gives median absolute relative coefficient errors across seeds.
+
+| Coefficient | Initial | Truth | Adam then L-BFGS | fltorch LM |
+|---|---:|---:|---:|---:|
+| Convection | 0.5 | 1 | 36.4% | 0.119% |
+| Viscosity | 0.25 | 0.1 | 56.3% | 0.799% |
+<!-- matched:end -->
+
+We jointly selected the Adam rate (0.003 or 0.01) and switch time (20% or 50%) for each problem on seed 43.
+All four selected the higher rate, so a wider search could improve the baseline.
+The three test seeds (0, 1, 2) each change both the initial weights and the data.
+The networks have two hidden layers of width 24. These tests favour methods that work well
+on small dense systems. The error ratios at a short deadline do not measure training speedup.
+
+[Equations, protocol and limitations](benchmarks/results/matched.md) ·
+[All tuning and test runs](benchmarks/results/matched.json) ·
+[Training script](benchmarks/bench_matched.py)
+
+### Time to accuracy in three applications
+
+The [five-seed study](benchmarks/results/domains.md) tracks when each method first
+reaches 10%, 1%, 0.1% and 0.01% relative field error. It also checks final-state
+fidelity for a nonlinear Schrödinger soliton, delta for a five-asset Black–Scholes
+basket call and parameter recovery from noisy Navier–Stokes velocities.
+The five-second runs used a shared desktop with elevated CPU load at startup.
+
+[Convergence curves](benchmarks/results/domains.png) · [Raw measurements](benchmarks/results/domains.json) · [Reproduction commands](benchmarks/README.md#time-to-accuracy)
+
 ## Installation
 
 ```bash
@@ -17,6 +112,24 @@ Or directly from GitHub:
 ```bash
 pip install git+https://github.com/PinnSpace/forward-laplacian-torch
 ```
+
+### Guides for installed packages
+
+Wheels built from this checkout include the guides. Installing the package does
+not automatically load instructions into a coding agent. Add this line to your
+own project's agent instructions or paste it into your prompt.
+
+> Before tuning fltorch, run `python -m fltorch.guide` and `python -m fltorch.guide tuning`.
+> Apply the relevant choices and check held-out error against a reference.
+
+```bash
+python -m fltorch.guide
+python -m fltorch.guide tuning
+python -m fltorch.guide limits
+```
+
+For older installations without the command, read [AGENTS.md](AGENTS.md) and
+[TUNING_GUIDE.md](TUNING_GUIDE.md). The reproduction scripts require the repository.
 
 See [Choosing a faster setup](#choosing-a-faster-setup) for the performance options
 and the [tuning guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md) for memory, accuracy and convergence.
@@ -192,103 +305,6 @@ The step and loss equal those of `step()`: the mean of each block is taken over 
 The test suite compares against `torch.func` and nested `torch.autograd` in `float64`, on CPU and CUDA, and requires a relative error below `1e-11` for values, gradients, operators and parameter Jacobians, for every activation, with real and complex output.
 
 The `P × P` and Woodbury steps are required to agree to the same tolerance at moderate damping. As `λ → 0` the *larger* of the two systems becomes singular, and its step loses accuracy like `ε ||J||² / λ`. `solver="auto"` always picks the smaller one, which stays below `1e-11` against an SVD reference down to `λ = 1e-8` for full-rank `J`.
-
-## Benchmarks
-
-The baseline tables below use an Intel i7-9700K (8 threads), NVIDIA RTX 2080
-8 GB, Windows 11, Python 3.13.5 and PyTorch 2.11.0+cu128. See
-[`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py) and [the recorded tables](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/tables.md).
-The convergence runs used version 0.1.1 without the mixed-precision solver.
-The [CUDA comparisons](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#benchmark-your-setup) separately measure
-graph replay, fused kernels and batched CG products.
-
-### Laplacian
-
-Laplacian of an MLP (4 hidden layers of width 64, `tanh`, `float32`) and the gradient of its mean square in all parameters, as in one PINN training step. Median time in ms / peak allocated memory in MiB.
-
-CPU, 1024 points:
-
-| d | fltorch | double autograd | `torch.func` hessian | `torch.func` jvp of grad |
-|---:|---:|---:|---:|---:|
-| 2 | **5.4** / 14 | 7.7 / 15 | 13.2 / 14 | 12.3 / 14 |
-| 4 | **6.5** / 19 | 13.7 / 27 | 15.4 / 23 | 14.3 / 23 |
-| 8 | **9.0** / 29 | 25.7 / 50 | 22.5 / 42 | 21.1 / 41 |
-| 16 | **16.5** / 47 | 50.0 / 97 | 43.3 / 78 | 40.5 / 77 |
-| 32 | **30.9** / 83 | 100.0 / 192 | 89.1 / 153 | 86.3 / 149 |
-
-CUDA, 16384 points:
-
-| d | fltorch | double autograd | `torch.func` hessian | `torch.func` jvp of grad |
-|---:|---:|---:|---:|---:|
-| 2 | **6.1** / 224 | 9.8 / 245 | 13.8 / 228 | 13.1 / 228 |
-| 4 | **7.6** / 304 | 17.1 / 430 | 16.3 / 373 | 15.6 / 372 |
-| 8 | **11.0** / 465 | 31.8 / 804 | 22.4 / 664 | 22.6 / 660 |
-| 16 | **17.8** / 749 | 61.1 / 1563 | 39.2 / 1252 | 39.5 / 1236 |
-| 32 | **30.3** / 1324 | 120.1 / 3130 | 74.2 / 2452 | 74.0 / 2388 |
-
-![Time and peak memory over the input dimension](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/benchmarks/results/derivatives.png)
-
-- Against the faster `torch.func` variant the gain is 2.2 to 2.8 times on the CPU and 2.0 to 2.4 times on the GPU. All methods scale linearly in `d`; the forward Laplacian has the smaller constant.
-- With 1024 points on the GPU, kernel launches dominate and the time does not depend on `d` (about 5 ms, against 13 ms for `torch.func`). Double autograd launches kernels per dimension and reaches 108 ms at `d = 32`.
-- When only the Laplacian is needed, without parameter gradients, double autograd uses *less* memory (62 against 432 MiB at `d = 32`, 16384 points), because it treats one dimension at a time. It takes three times as long.
-
-### Levenberg–Marquardt step
-
-Time in ms for 512 residuals of the 4D Helmholtz problem, `float64`:
-
-| P | Jacobian CPU | P×P CPU | Woodbury CPU | Jacobian CUDA | P×P CUDA | Woodbury CUDA |
-|---:|---:|---:|---:|---:|---:|---:|
-| 641 | 4.7 | 2.9 | 2.1 | 6.7 | 4.1 | 3.5 |
-| 2305 | 6.4 | 45.8 | 5.3 | 6.7 | 8.1 | 6.6 |
-| 4993 | 8.4 | 326.6 | 10.0 | 6.7 | 22.7 | 5.7 |
-| 8705 | 10.9 | 1340.0 | 16.7 | 6.7 | 67.4 | 6.1 |
-
-With `N ≫ P` the memory of `step` is set by the Jacobian, that of `step_chunked` by the chunk size (1024 points) and `P²`. One full step on CUDA, `float64`, time in ms / peak allocated memory in MiB:
-
-| N | P | `step` | `step_chunked` |
-|---:|---:|---:|---:|
-| 4096 | 1249 | 15 / 118 | 37 / 59 |
-| 16384 | 1249 | 35 / 469 | 116 / 59 |
-| 32768 | 1249 | 66 / 939 | 221 / 59 |
-| 4096 | 2641 | 23 / 224 | 86 / 161 |
-| 16384 | 2641 | 63 / 893 | 242 / 161 |
-| 32768 | 2641 | 118 / 1786 | 449 / 161 |
-
-### Stress tests
-
-[`benchmarks/ml_stress.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/ml_stress.py) runs harder cases, [before](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/ml_stress_baseline.json) and [after](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/ml_stress_after.json) the changes since version 0.3.0. Time per call or step / peak memory; one seed unless stated otherwise.
-
-| case | before | after |
-|---|---:|---:|
-| S1: Laplacian and its parameter gradient, `d = 256`, width 64, CPU, 512 points | 188 ms / 453 MiB | 31 ms / 79 MiB |
-| S1: the same on CUDA, 2048 points | 32.5 ms / 1819 MiB | 7.7 ms / 348 MiB |
-| S2b: `N = 8192`, `P = 25081`, Woodbury, `float64` | 535 ms / 3136 MiB (a) | 272 ms / 1139 MiB |
-| S3: `step_chunked`, `N = 32768`, `P = 2641` | 1233 ms / 162 MiB | 449 ms / 162 MiB |
-| S5: Boussinesq `(u, v, p, T)`, 5888 residuals, `P = 1964`, CUDA | 46 ms | 26 ms |
-| S7: architectures and activations with a fast Jacobian | 2 of 12 | 12 of 12 |
-| S8: `step_chunked`, `P = 19329` and `29569`, `N = 32768` | out of memory (b) | 1.3 s / 1.1 GiB and 1.5 s / 2.3 GiB with `solver="cg"` |
-
-(a) Jacobian and solve only; the new number is a whole step. (b) Already at `N = 2048`; the default solver still does.
-
-- **S7.** A step of the `Conv1d` net went from 752 to 7 ms and of the `LayerNorm` MLP from 1122 to 14 ms, compared with nested autograd. The `LayerNorm` rule does not use `F.layer_norm`, whose third derivative is wrong in PyTorch 2.11.
-- **S8.** Poisson problems on centered cubes, fresh points at every step, 15 seconds each. Relative error with `solver="cg"`: 7.9e-4 in 20D and 4.9e-5 in 100D; with the Woodbury solver and `tolerance=1e-3` 4.8e-4 and 4.9e-4. Adam with the best of four learning rates, which was the largest one tried: 6.1e-3 and 3.8e-3.
-- **S9.** On 3 of 3 seeds, a ring of 100 coupled oscillators reaches 3.0e-2 to 3.1e-2, where the best sum over pairs has 2.7e-2, and a bright soliton of the nonlinear Schrödinger equation 1.8e-4 to 2.3e-4. The tests also compare trained networks with an independent fourth-order split-step solver (Yoshida, `complex128`).
-- **S10.** Black-Scholes for 10 and 100 assets with a covariance of rank 5: passing the factor `sigma` instead of `A` makes the residual 3.1 and 27 times faster on CUDA (2.4 and 19 on the CPU), and a whole step in 100D takes 38 instead of 73 ms at the same accuracy (3.4e-3 and 3.3e-3).
-- **S11.** Navier-Stokes, 100 steps in 5 to 6 seconds: velocity errors of 9.4e-5 for the 2D Taylor-Green vortex and 1.2e-4 for the 3D Ethier-Steinman flow, pressure errors of 7.7e-4 and 1.8e-4.
-
-### Convergence against Adam
-
-Relative `L²` error against the exact solution, median (range) over three seeds; one seed for the 2D problem. Adam uses the same network, sampling distribution, batch size and `float64`, with a fresh batch every step and cosine decay; LM draws new points every 5 or 10 steps. It gets five times the training time of Levenberg–Marquardt (LM). Its learning rate was chosen per problem from `{0.003, 0.01, 0.03, 0.1}` on seed 0; `0.03` was best each time.
-
-| problem | LM | time | Adam + forward Laplacian | Adam + autograd | time |
-|---|---:|---:|---:|---:|---:|
-| 4D Helmholtz (CUDA) | **1.9e-3** (1.4e-3 to 2.1e-3) | 7 s | 0.20 (0.18 to 0.22) | 0.88 (0.81 to 0.89) | 37 s |
-| 1D Schrödinger (CPU) | **2.4e-3** (2.3e-3 to 2.6e-3) | 10 s | 0.23 (0.22 to 0.29) | 0.31 (0.25 to 0.32) | 48 s |
-| 2D Schrödinger (CUDA) | **1.9e-2** | 30 s | 0.47 | 0.76 | 151 s |
-
-![Error over training time](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/benchmarks/results/convergence.png)
-
-The jumps in the Schrödinger curves mark the start of a new time window. Adam is still improving on the Helmholtz problem when its budget ends, so the table compares accuracy at a given time and says nothing about Adam's limit. The networks are small (about 700 to 1300 parameters), which is where a dense second-order method is at its best.
 
 ## Limitations
 

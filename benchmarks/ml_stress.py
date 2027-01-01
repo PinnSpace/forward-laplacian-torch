@@ -2,7 +2,7 @@
 
     python benchmarks/ml_stress.py                     # every case, printed only
     python benchmarks/ml_stress.py --cases S1 S6a S7   # a subset; S6 selects S6a to S6e
-    python benchmarks/ml_stress.py --out               # also write results/ml_stress_baseline.json
+    python benchmarks/ml_stress.py --out               # also write archive/legacy/ml_stress_baseline.json
     python benchmarks/ml_stress.py --devices cpu --out cpu_only.json
 
 Cases:
@@ -1009,9 +1009,14 @@ def case_s8(board: Board, budget=5.0) -> None:
                         device = torch.device("cuda")
                         steps = train_adam(net.parameters(), draw, budget, 1e-3, device, lambda *_: None)
                         out = {"lr": 1e-3}
+                    # Disjoint from the fixed seed 0 and fresh seeds 1 through 10**9 - 1.
+                    notes["test_seed"] = 10**9
                     with torch.no_grad():
                         test = torch.rand(
-                            20000, d, device="cuda", generator=torch.Generator("cuda").manual_seed(1)
+                            20000,
+                            d,
+                            device="cuda",
+                            generator=torch.Generator("cuda").manual_seed(notes["test_seed"]),
                         )
                         exact = ridge(test)
                         out["rel_l2"] = relative_l2(net(test), exact)
