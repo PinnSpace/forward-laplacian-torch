@@ -65,7 +65,6 @@ def main():
         "| Problem | Adam then L-BFGS | fltorch LM | Adam rate | Switch at |",
         "|---|---:|---:|---:|---:|",
     ]
-    inverse = []
     wins = 0
     for i, (case, groups) in enumerate(summary(data)):
         wins += sum(lm["error"] < hybrid["error"] for hybrid, lm in zip(*groups, strict=True))
@@ -79,30 +78,13 @@ def main():
             ax.scatter(median(e), y, s=55, color=COLORS[j], label=METHODS[j] if not i else None)
             print(case, ["hybrid", "LM"][j], e, t)
             if case == "Inverse NS":
-                inverse.append(
-                    [median(abs(r["coeff"][k] / v - 1) for r in g) for k, v in enumerate([1, 0.1])]
-                )
                 print(
                     "Median relative parameter errors",
                     *[median(abs(r["coeff"][k] / v - 1) for r in g) for k, v in enumerate([1, 0.1])],
                 )
         lr, s = groups[0][0]["config"]
         table.append(f"| {LABELS[case]} | {fields[0]} | {fields[1]} | {lr} | {s:.0%} |")
-    table.extend(
-        [
-            "",
-            f"LM had lower field error in **{wins} of 12 paired runs**.",
-            "",
-            "**Inverse Navier-Stokes.** With 256 noise-free velocity measurements and no pressure data,",
-            "both methods fitted the velocity, pressure and two unknown coefficients together.",
-            "The table gives median absolute relative coefficient errors across seeds.",
-            "",
-            "| Coefficient | Initial | Truth | Adam then L-BFGS | fltorch LM |",
-            "|---|---:|---:|---:|---:|",
-            f"| Convection | 0.5 | 1 | {100 * inverse[0][0]:.3g}% | {100 * inverse[1][0]:.3g}% |",
-            f"| Viscosity | 0.25 | 0.1 | {100 * inverse[0][1]:.3g}% | {100 * inverse[1][1]:.3g}% |",
-        ]
-    )
+    table.extend(["", f"LM had lower field error in **{wins} of 12 paired runs**."])
     ax.set_yticks(range(3, -1, -1), LABELS.values())
     ax.set_ylim(-0.45, 3.45)
     ax.set_xscale("log")

@@ -6,12 +6,45 @@
     "cpu": "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz",
     "threads": 8,
     "date": "2027-01-01",
-    "cpu_load_percent": 22.0,
+    "cpu_load_percent": 14.1,
     "gpu": "NVIDIA GeForce RTX 2080",
     "cuda": "12.8",
-    "gpu_load_percent": 14.0,
-    "gpu_memory_used_mib": 1797.0,
-    "revision": "80877275dfbc7eb7e6c829dfc81a3d3e47d627bd"
+    "gpu_load_percent": 11.0,
+    "gpu_memory_used_mib": 1031.0,
+    "revision": "80877275dfbc7eb7e6c829dfc81a3d3e47d627bd",
+    "dirty": true,
+    "precision": "FP64",
+    "source_sha256": {
+      "reproduce.py": "4c2b223d2f370d41be040fc4eae8ab0eb95a5bda35ec030988eec1897ece87a0",
+      "fltorch/__init__.py": "bff994bbd68f26bddd2cd126769dab8249adf525934e7c030ea30c6a0e9dce06",
+      "fltorch/_fused.py": "ff6d7f4d7d6ea7c7d627cc932afa56aae893f3f43d4f77e6d76cc35fb809b3f8",
+      "fltorch/cuda.py": "aea244c78c05f17e106ff630ab51fac3e994d1c934f81a753fa513781222672c",
+      "fltorch/features.py": "6f1e1a05b71d1d717982aa6c396cf3b59e4217a32fa952ad3c7233ed933a78bd",
+      "fltorch/jacobian.py": "72e9f3eee85df2804534efdbfcb05efe2120334b08661bd64f2b3699ac9c9306",
+      "fltorch/laplacian.py": "ea69d5502173a2f0a23a81f0c102b9ce84b7ed73f2253e832f1229d7751646ed",
+      "fltorch/optim.py": "a29c8159269cae830e8be3c4958447b06bb8d896c457d9180711e011007fb3b9",
+      "benchmarks/bench.py": "a68759134f41bb7149c5d7816cd592ec16317f03efdb069f6cda23afaf1607f6",
+      "benchmarks/bench_audit.py": "752f8b6eba70145fd9295cf5dd69656cf6c6d6c1462e0b270df694024b008029",
+      "benchmarks/bench_chunked_cg.py": "dfb70e96fa176272f4c9ce1f6e3f35bd67bca2299d90e4bde295115ac05be516",
+      "benchmarks/bench_coefficients.py": "846b96a8ecb5160b5b9f4695b513375008acc581e14ce1c1bdb0556daf34ee66",
+      "benchmarks/bench_contractions.py": "9204ef1ca5f43bb9cad848e3bdfd812fc2c42986fa16b997230c141207097080",
+      "benchmarks/bench_cuda.py": "b1853cc2f76ffd4b7f75794f66b105a2bb00d4516c00b60697a2585d78e2fd10",
+      "benchmarks/bench_domains.py": "e709645ef4a5a029214aa02cadbca011fc29426439754dadd5017ea9a379983a",
+      "benchmarks/bench_fused.py": "3562da050b5c900c431746e44437adf70d317a80c9c4845f82c5ace7ee129990",
+      "benchmarks/bench_inverse_ns.py": "925e49c7000dd472ca934a88352d5be9572afb93e14f2a8e13e69d04c1d70cf2",
+      "benchmarks/bench_matched.py": "a7b2af9622dd53b3da2a24db348dca94b85a73d6597dc1538a94ae1da1295812",
+      "benchmarks/bench_paths.py": "e807f5391123c884213cc8601ff8493a5bbba50d57804650a916efe404635476",
+      "benchmarks/bench_qm_adam.py": "156bd3d91dfdf1c5772090edae70d0ec563d08ce15a2a000a244c52fef43e779",
+      "benchmarks/bench_qm_ring.py": "2af5b1ce66d3576b2c24a82633f4636364f40936331f0ff605c582cfe9413441",
+      "benchmarks/bench_solvers.py": "e2aae76dd5d4058ac2231fff0cbc3d69335a6aaeca7d83bd541f7403b8f6b2f1",
+      "benchmarks/ml_stress.py": "e2afd24885bc1fb318c784048e3fe5650e7b44b46df488c0868ba1cbb1dbbf51",
+      "benchmarks/report_audit.py": "616b7109c5fa0bdcd93b2d8dfa5d5d3176fa736268b17e366221e3abf6d6c039",
+      "benchmarks/report_domains.py": "916cfab838d3bcfa894b654a235b06eb7b90cf7eec0bd1799775e06a1313548c",
+      "benchmarks/report_matched.py": "18568310b72088f828b0f2071283e15e61be0b9cf2db8163490977986ec2d46b",
+      "examples/common.py": "0f4d99353a4be5382db4e30efd9d2f7124f3f8286e293cc19d44feaec201f032",
+      "examples/helmholtz_4d.py": "deee8dac887db71949b01b4dfc40b211c6a50833983291577ed9b5cf7bd7f584",
+      "examples/schrodinger_oscillator.py": "da2a62a3839e974ec133f4cb3bf88f1411e01a1612a8934f022d410a94ff312d"
+    }
   },
   "budget": 3.0,
   "rows": [
@@ -22,12 +55,12 @@
         0.003,
         0.2
       ],
-      "seconds": 3.0233630999991874,
-      "error": 0.000422826354460316,
-      "adam": 290,
-      "switch": 0.6019637000008515,
-      "steps": 28,
-      "calls": 171,
+      "seconds": 3.0987521999995806,
+      "error": 0.00025036948547016126,
+      "adam": 295,
+      "switch": 0.6048026999997091,
+      "steps": 29,
+      "calls": 177,
       "coeff": null
     },
     {
@@ -37,12 +70,12 @@
         0.003,
         0.5
       ],
-      "seconds": 3.0184303000005457,
-      "error": 0.00048219533721759487,
-      "adam": 740,
-      "switch": 1.5081334000005882,
-      "steps": 18,
-      "calls": 108,
+      "seconds": 3.120315099997242,
+      "error": 0.00046590033481613185,
+      "adam": 780,
+      "switch": 1.5041934000000765,
+      "steps": 22,
+      "calls": 132,
       "coeff": null
     },
     {
@@ -52,12 +85,12 @@
         0.01,
         0.2
       ],
-      "seconds": 3.017034300000887,
-      "error": 0.00023753559715829155,
-      "adam": 290,
-      "switch": 0.6009539999995468,
-      "steps": 27,
-      "calls": 163,
+      "seconds": 3.0349959999985003,
+      "error": 0.0002364719423499281,
+      "adam": 295,
+      "switch": 0.6001405999995768,
+      "steps": 28,
+      "calls": 169,
       "coeff": null
     },
     {
@@ -67,136 +100,136 @@
         0.01,
         0.5
       ],
-      "seconds": 3.047011399999974,
-      "error": 0.0004703548367926267,
-      "adam": 740,
-      "switch": 1.512055600000167,
+      "seconds": 3.026630499996827,
+      "error": 0.0007615707154798259,
+      "adam": 785,
+      "switch": 1.5033071999969252,
+      "steps": 21,
+      "calls": 127,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 0,
+      "config": [
+        0.01,
+        0.2
+      ],
+      "seconds": 3.136643900001218,
+      "error": 0.00023005038459482152,
+      "adam": 295,
+      "switch": 0.6076623000008112,
+      "steps": 26,
+      "calls": 160,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 0,
+      "config": null,
+      "seconds": 3.0095908000002964,
+      "error": 4.5956341379799256e-07,
+      "adam": 0,
+      "switch": null,
+      "steps": 174,
+      "calls": 0,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 1,
+      "config": null,
+      "seconds": 3.009941099997377,
+      "error": 4.615168758963426e-07,
+      "adam": 0,
+      "switch": null,
+      "steps": 184,
+      "calls": 0,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 1,
+      "config": [
+        0.01,
+        0.2
+      ],
+      "seconds": 3.083467100001144,
+      "error": 0.0001994037462726549,
+      "adam": 305,
+      "switch": 0.6081382000011217,
+      "steps": 29,
+      "calls": 177,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 2,
+      "config": [
+        0.01,
+        0.2
+      ],
+      "seconds": 3.074956500000553,
+      "error": 0.0003001923251248068,
+      "adam": 305,
+      "switch": 0.6025451000023168,
+      "steps": 27,
+      "calls": 165,
+      "coeff": null
+    },
+    {
+      "case": "Burgers",
+      "seed": 2,
+      "config": null,
+      "seconds": 3.013021899998421,
+      "error": 8.921172401799346e-07,
+      "adam": 0,
+      "switch": null,
+      "steps": 171,
+      "calls": 0,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 43,
+      "config": [
+        0.003,
+        0.2
+      ],
+      "seconds": 3.050980399999389,
+      "error": 0.47840616292055005,
+      "adam": 175,
+      "switch": 0.6005098999994516,
+      "steps": 26,
+      "calls": 157,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 43,
+      "config": [
+        0.003,
+        0.5
+      ],
+      "seconds": 3.087919300000067,
+      "error": 0.2901180375790552,
+      "adam": 455,
+      "switch": 1.5091437000010046,
       "steps": 19,
       "calls": 114,
       "coeff": null
     },
     {
-      "case": "Burgers",
-      "seed": 0,
-      "config": [
-        0.01,
-        0.2
-      ],
-      "seconds": 3.0638886999986426,
-      "error": 0.00022978123309665109,
-      "adam": 285,
-      "switch": 0.6073560999993788,
-      "steps": 27,
-      "calls": 166,
-      "coeff": null
-    },
-    {
-      "case": "Burgers",
-      "seed": 0,
-      "config": null,
-      "seconds": 3.0171871000002284,
-      "error": 5.268803754164343e-07,
-      "adam": 0,
-      "switch": null,
-      "steps": 167,
-      "calls": 0,
-      "coeff": null
-    },
-    {
-      "case": "Burgers",
-      "seed": 1,
-      "config": null,
-      "seconds": 3.0077545999993163,
-      "error": 4.4851065500990264e-07,
-      "adam": 0,
-      "switch": null,
-      "steps": 186,
-      "calls": 0,
-      "coeff": null
-    },
-    {
-      "case": "Burgers",
-      "seed": 1,
-      "config": [
-        0.01,
-        0.2
-      ],
-      "seconds": 3.0131140000012238,
-      "error": 0.0001958950755403668,
-      "adam": 310,
-      "switch": 0.6039732000008371,
-      "steps": 30,
-      "calls": 182,
-      "coeff": null
-    },
-    {
-      "case": "Burgers",
-      "seed": 2,
-      "config": [
-        0.01,
-        0.2
-      ],
-      "seconds": 3.003407899999729,
-      "error": 0.0003088427142334993,
-      "adam": 295,
-      "switch": 0.6009371000000101,
-      "steps": 30,
-      "calls": 182,
-      "coeff": null
-    },
-    {
-      "case": "Burgers",
-      "seed": 2,
-      "config": null,
-      "seconds": 3.001211599999806,
-      "error": 9.504350651278991e-07,
-      "adam": 0,
-      "switch": null,
-      "steps": 168,
-      "calls": 0,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
-      "seed": 43,
-      "config": [
-        0.003,
-        0.2
-      ],
-      "seconds": 3.040914299999713,
-      "error": 0.4939437286625478,
-      "adam": 175,
-      "switch": 0.6157796999996208,
-      "steps": 24,
-      "calls": 145,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
-      "seed": 43,
-      "config": [
-        0.003,
-        0.5
-      ],
-      "seconds": 3.0880204000004596,
-      "error": 0.3038434893972423,
-      "adam": 435,
-      "switch": 1.5112669999998616,
-      "steps": 20,
-      "calls": 120,
-      "coeff": null
-    },
-    {
       "case": "Schrodinger",
       "seed": 43,
       "config": [
         0.01,
         0.2
       ],
-      "seconds": 3.0586300999984815,
+      "seconds": 3.066171399997984,
       "error": 0.3452837465921636,
       "adam": 175,
-      "switch": 0.6107533999984298,
+      "switch": 0.605654200000572,
       "steps": 26,
       "calls": 157,
       "coeff": null
@@ -208,20 +241,74 @@
         0.01,
         0.5
       ],
-      "seconds": 3.0907349999997678,
-      "error": 0.2581464930636436,
+      "seconds": 3.0300777000011294,
+      "error": 0.2659109892124843,
       "adam": 445,
-      "switch": 1.5085729000002175,
-      "steps": 20,
-      "calls": 120,
+      "switch": 1.5166334999994433,
+      "steps": 19,
+      "calls": 114,
       "coeff": null
     },
     {
       "case": "Schrodinger",
       "seed": 0,
       "config": null,
-      "seconds": 3.000100900000689,
-      "error": 0.00017471386733558162,
+      "seconds": 3.0199920000013663,
+      "error": 0.00019237457918896929,
+      "adam": 0,
+      "switch": null,
+      "steps": 131,
+      "calls": 0,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 0,
+      "config": [
+        0.01,
+        0.5
+      ],
+      "seconds": 3.1171541000003344,
+      "error": 0.3701149510746134,
+      "adam": 435,
+      "switch": 1.5004052999975102,
+      "steps": 20,
+      "calls": 120,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 1,
+      "config": [
+        0.01,
+        0.5
+      ],
+      "seconds": 3.0434709999972256,
+      "error": 0.4382687481000122,
+      "adam": 435,
+      "switch": 1.5001858999967226,
+      "steps": 19,
+      "calls": 115,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 1,
+      "config": null,
+      "seconds": 3.0174460999987787,
+      "error": 0.0002941523638368179,
+      "adam": 0,
+      "switch": null,
+      "steps": 137,
+      "calls": 0,
+      "coeff": null
+    },
+    {
+      "case": "Schrodinger",
+      "seed": 2,
+      "config": null,
+      "seconds": 3.0172306999993452,
+      "error": 0.0003429757282850358,
       "adam": 0,
       "switch": null,
       "steps": 135,
@@ -230,69 +317,15 @@
     },
     {
       "case": "Schrodinger",
-      "seed": 0,
-      "config": [
-        0.01,
-        0.5
-      ],
-      "seconds": 3.0147612000000663,
-      "error": 0.37268174214713934,
-      "adam": 440,
-      "switch": 1.5118445000007341,
-      "steps": 19,
-      "calls": 115,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
-      "seed": 1,
-      "config": [
-        0.01,
-        0.5
-      ],
-      "seconds": 3.04823739999847,
-      "error": 0.4000678192263218,
-      "adam": 450,
-      "switch": 1.5125350999987859,
-      "steps": 20,
-      "calls": 120,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
-      "seed": 1,
-      "config": null,
-      "seconds": 3.0136985999997705,
-      "error": 0.0002871786790383696,
-      "adam": 0,
-      "switch": null,
-      "steps": 146,
-      "calls": 0,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
-      "seed": 2,
-      "config": null,
-      "seconds": 3.0081776000006357,
-      "error": 0.0003385096075696942,
-      "adam": 0,
-      "switch": null,
-      "steps": 136,
-      "calls": 0,
-      "coeff": null
-    },
-    {
-      "case": "Schrodinger",
       "seed": 2,
       "config": [
         0.01,
         0.5
       ],
-      "seconds": 3.0883284999999887,
-      "error": 0.2608832296443661,
-      "adam": 445,
-      "switch": 1.5151778999988892,
+      "seconds": 3.067652599998837,
+      "error": 0.23375912934329407,
+      "adam": 455,
+      "switch": 1.5106660999990709,
       "steps": 20,
       "calls": 120,
       "coeff": null
@@ -304,12 +337,12 @@
         0.003,
         0.2
       ],
-      "seconds": 3.027709500000128,
-      "error": 0.03462083537197405,
+      "seconds": 3.041209200000594,
+      "error": 0.03693806664551485,
       "adam": 85,
-      "switch": 0.6268963000002259,
-      "steps": 23,
-      "calls": 138,
+      "switch": 0.6114626999988104,
+      "steps": 22,
+      "calls": 132,
       "coeff": null
     },
     {
@@ -319,10 +352,10 @@
         0.003,
         0.5
       ],
-      "seconds": 3.0860198000009404,
-      "error": 0.03635569287295537,
-      "adam": 220,
-      "switch": 1.526926900000035,
+      "seconds": 3.0243976000019757,
+      "error": 0.03658205908892748,
+      "adam": 225,
+      "switch": 1.5044177000017953,
       "steps": 17,
       "calls": 102,
       "coeff": null
@@ -334,12 +367,12 @@
         0.01,
         0.2
       ],
-      "seconds": 3.0344187000009697,
-      "error": 0.027078060294626522,
-      "adam": 85,
-      "switch": 0.6053069999998115,
-      "steps": 22,
-      "calls": 132,
+      "seconds": 3.0527583999974013,
+      "error": 0.02775729120332784,
+      "adam": 90,
+      "switch": 0.618699700000434,
+      "steps": 23,
+      "calls": 138,
       "coeff": null
     },
     {
@@ -349,12 +382,12 @@
         0.01,
         0.5
       ],
-      "seconds": 3.1541897999995854,
-      "error": 0.03007870428468331,
-      "adam": 210,
-      "switch": 1.5201453000008769,
-      "steps": 16,
-      "calls": 98,
+      "seconds": 3.0499769000016386,
+      "error": 0.027745792855954996,
+      "adam": 220,
+      "switch": 1.5108327999987523,
+      "steps": 17,
+      "calls": 102,
       "coeff": null
     },
     {
@@ -362,25 +395,25 @@
       "seed": 0,
       "config": [
         0.01,
-        0.2
+        0.5
       ],
-      "seconds": 3.0521463000004587,
-      "error": 0.023708850825643713,
-      "adam": 80,
-      "switch": 0.6381677999997919,
-      "steps": 20,
-      "calls": 120,
+      "seconds": 3.0340828000007605,
+      "error": 0.021395830102862907,
+      "adam": 230,
+      "switch": 1.5261389000006602,
+      "steps": 17,
+      "calls": 102,
       "coeff": null
     },
     {
       "case": "Poisson",
       "seed": 0,
       "config": null,
-      "seconds": 3.0028805999991164,
-      "error": 0.002090905901614169,
+      "seconds": 3.008707000000868,
+      "error": 0.0020129227064166837,
       "adam": 0,
       "switch": null,
-      "steps": 155,
+      "steps": 165,
       "calls": 0,
       "coeff": null
     },
@@ -388,11 +421,11 @@
       "case": "Poisson",
       "seed": 1,
       "config": null,
-      "seconds": 3.0133756999985053,
-      "error": 0.0024268828040104,
+      "seconds": 3.0018959999979415,
+      "error": 0.0023459583460295336,
       "adam": 0,
       "switch": null,
-      "steps": 158,
+      "steps": 165,
       "calls": 0,
       "coeff": null
     },
@@ -401,14 +434,14 @@
       "seed": 1,
       "config": [
         0.01,
-        0.2
+        0.5
       ],
-      "seconds": 3.102663699999539,
-      "error": 0.02511872770827652,
-      "adam": 85,
-      "switch": 0.6175471000005928,
-      "steps": 23,
-      "calls": 139,
+      "seconds": 3.101676199999929,
+      "error": 0.032606842883054654,
+      "adam": 230,
+      "switch": 1.5281465000007302,
+      "steps": 17,
+      "calls": 102,
       "coeff": null
     },
     {
@@ -416,25 +449,25 @@
       "seed": 2,
       "config": [
         0.01,
-        0.2
+        0.5
       ],
-      "seconds": 3.116435399999318,
-      "error": 0.03281587707717951,
-      "adam": 85,
-      "switch": 0.6273024000001897,
-      "steps": 23,
-      "calls": 138,
+      "seconds": 3.0712739000009606,
+      "error": 0.03075176313795887,
+      "adam": 230,
+      "switch": 1.5247798999989755,
+      "steps": 17,
+      "calls": 103,
       "coeff": null
     },
     {
       "case": "Poisson",
       "seed": 2,
       "config": null,
-      "seconds": 3.006975499998589,
-      "error": 0.0019719621698817717,
+      "seconds": 3.0123330999995233,
+      "error": 0.0019091001247406925,
       "adam": 0,
       "switch": null,
-      "steps": 158,
+      "steps": 167,
       "calls": 0,
       "coeff": null
     },
@@ -445,10 +478,10 @@
         0.003,
         0.2
       ],
-      "seconds": 3.0817882000010286,
+      "seconds": 3.049425599998358,
       "error": 0.02311470366845798,
       "adam": 85,
-      "switch": 0.6280635000002803,
+      "switch": 0.6111118999979226,
       "steps": 23,
       "calls": 138,
       "coeff": [
@@ -463,15 +496,15 @@
         0.003,
         0.5
       ],
-      "seconds": 3.10935470000004,
-      "error": 0.02551625746386448,
-      "adam": 215,
-      "switch": 1.5111634000004415,
+      "seconds": 3.0625605000022915,
+      "error": 0.02639617591060492,
+      "adam": 220,
+      "switch": 1.5194596000001184,
       "steps": 17,
       "calls": 102,
       "coeff": [
-        0.47635071354641023,
-        0.046571499838796784
+        0.41750974226706405,
+        0.04823509386130127
       ]
     },
     {
@@ -481,15 +514,15 @@
         0.01,
         0.2
       ],
-      "seconds": 3.0871385999998893,
-      "error": 0.022396186576610716,
+      "seconds": 3.103687999999238,
+      "error": 0.0245185174607579,
       "adam": 85,
-      "switch": 0.6194023000007292,
-      "steps": 23,
-      "calls": 138,
+      "switch": 0.6110544000002847,
+      "steps": 22,
+      "calls": 132,
       "coeff": [
-        0.5786446528136047,
-        0.060523225169145684
+        0.5478816089183796,
+        0.0622586944949735
       ]
     },
     {
@@ -499,73 +532,73 @@
         0.01,
         0.5
       ],
-      "seconds": 3.044804799999838,
-      "error": 0.027545638501676312,
-      "adam": 215,
-      "switch": 1.5096427999997104,
+      "seconds": 3.0731408999999985,
+      "error": 0.02646761432305644,
+      "adam": 220,
+      "switch": 1.5031612999991921,
       "steps": 17,
       "calls": 102,
       "coeff": [
-        0.4899973275210925,
-        0.05791476990137841
+        0.5097227352783147,
+        0.06754865040425724
       ]
     },
     {
       "case": "Inverse NS",
       "seed": 0,
       "config": null,
-      "seconds": 3.013213899999755,
-      "error": 0.0002192194246646913,
+      "seconds": 3.0206579999976384,
+      "error": 0.00021654287776749908,
       "adam": 0,
       "switch": null,
-      "steps": 118,
+      "steps": 119,
       "calls": 0,
       "coeff": [
-        0.9985046151299192,
-        0.09923622814466039
+        0.9985202275727276,
+        0.0992516733087068
       ]
     },
     {
       "case": "Inverse NS",
       "seed": 0,
       "config": [
-        0.01,
+        0.003,
         0.2
       ],
-      "seconds": 3.090304399998786,
-      "error": 0.020159903883175068,
-      "adam": 80,
-      "switch": 0.6070706999998947,
-      "steps": 23,
-      "calls": 138,
+      "seconds": 3.022337599999446,
+      "error": 0.019475833881402237,
+      "adam": 85,
+      "switch": 0.6205083999993803,
+      "steps": 22,
+      "calls": 132,
       "coeff": [
-        0.6740347262679038,
-        0.058381137560337026
+        0.621309909636365,
+        0.04069967998133751
       ]
     },
     {
       "case": "Inverse NS",
       "seed": 1,
       "config": [
-        0.01,
+        0.003,
         0.2
       ],
-      "seconds": 3.0813952999997127,
-      "error": 0.018595824918219074,
+      "seconds": 3.087430499999755,
+      "error": 0.019553252603422513,
       "adam": 85,
-      "switch": 0.6194161000003078,
+      "switch": 0.6144698999996763,
       "steps": 23,
-      "calls": 138,
+      "calls": 139,
       "coeff": [
-        0.6115987410182597,
-        0.043667441587222855
+        0.6005738565708472,
+        0.03632275832363255
       ]
     },
     {
       "case": "Inverse NS",
       "seed": 1,
       "config": null,
-      "seconds": 3.017504999999801,
+      "seconds": 3.007438499997079,
       "error": 0.0001244021924204233,
       "adam": 0,
       "switch": null,
@@ -580,33 +613,33 @@
       "case": "Inverse NS",
       "seed": 2,
       "config": null,
-      "seconds": 3.0059731000001193,
-      "error": 8.487687486201792e-05,
+      "seconds": 3.013329799996427,
+      "error": 8.721162751519569e-05,
       "adam": 0,
       "switch": null,
-      "steps": 121,
+      "steps": 119,
       "calls": 0,
       "coeff": [
-        0.99939013264228,
-        0.09916720409008964
+        0.9993644756215848,
+        0.09915724910177218
       ]
     },
     {
       "case": "Inverse NS",
       "seed": 2,
       "config": [
-        0.01,
+        0.003,
         0.2
       ],
-      "seconds": 3.1015273000011803,
-      "error": 0.020205455521512018,
+      "seconds": 3.086100099997566,
+      "error": 0.022901251513526122,
       "adam": 85,
-      "switch": 0.6317505000006349,
+      "switch": 0.6175825999998779,
       "steps": 23,
       "calls": 138,
       "coeff": [
-        0.6357341320681711,
-        0.03855127676399545
+        0.532373257780964,
+        0.04363217883980911
       ]
     }
   ]

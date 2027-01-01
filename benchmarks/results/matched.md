@@ -62,6 +62,6 @@ solutions. The eight-dimensional example has a low-dimensional ridge plus a
 quadratic term. The inverse flow is synthetic and laminar. These data cannot
 establish asymptotic convergence, performance on turbulent data or scaling to
 large networks. Three seeds give descriptive ranges only. The GPU was shared
-with the desktop (14% utilisation at startup). Hardware load and clock changes
+with the desktop (11% utilisation at startup). Hardware load and clock changes
 can affect how many steps fit. The recorded Git revision identifies the library
 checkout. The accompanying scripts contain the experiment code.
