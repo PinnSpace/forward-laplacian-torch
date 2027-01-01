@@ -40,20 +40,24 @@ Three problems, five seeds, 5 seconds each. LM reached 1% error within 0.8 secon
 
 ## Reproduce
 
-Run from the repository root, with PyTorch installed for your hardware.
-
 ```bash
-python -m pip install -e ".[dev,bench]"
-python reproduce.py --check      # CPU, no training: equations, gradients and saved data
-python reproduce.py --suite all  # NVIDIA GPU: 88 runs, 6 minutes of training plus overhead
+git clone https://github.com/PinnSpace/forward-laplacian-torch
+cd forward-laplacian-torch
+python -m pip install -e ".[bench]"
+python reproduce.py --check      # No training: equations, gradients and saved data
+python reproduce.py --suite all  # 88 runs, 6 minutes of training plus overhead
 ```
+
+It uses an NVIDIA GPU if PyTorch finds one, otherwise the CPU. Choose with `--device cuda` or
+`--device cpu`. For the GPU, install the CUDA build of [PyTorch](https://pytorch.org/get-started/locally/) first.
 
 Use `--suite matched` or `--suite domains` to run one of them. Results go to a new folder
 in `reproductions/`, with a summary, every run, the hardware, versions, Git revision and
 source hashes. The published data is never overwritten. Close other programs first, because
 load on the machine changes how many steps fit in the time.
 
-Expect the same ordering and similar errors, not identical numbers.
+Do not expect identical numbers. On a CPU, the gap can be smaller than in the published GPU
+results, because these networks are small and the baseline gains more from cheap steps.
 
 **Before you cite the numbers, rerun from a clean commit.** The published runs used the solver
 code in revision `8087727`, but the benchmark scripts were not committed at the time. The

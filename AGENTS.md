@@ -50,7 +50,7 @@ see [collocation guidance](TUNING_GUIDE.md#collocation-points) for `resampled()`
 ## Compare and report
 
 - Use [the benchmark index](benchmarks/README.md) to locate the relevant script.
-  `python reproduce.py` runs the main comparison. `--suite domains` runs applications.
+  `python reproduce.py` runs the main comparison on CUDA if available, otherwise on CPU. `--suite domains` runs applications.
   Keep local outputs in `reproductions/` and publish only deliberately selected artifacts.
 - Pair initial weights and data across methods. Keep tuning seeds separate from test
   seeds. Record all configurations, failures, elapsed times, hardware and precision.

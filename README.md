@@ -53,6 +53,15 @@ residuals, try fresh points between steps and monitor error on unseen points.
 Keep each batch fixed during a step. For large systems, compare Woodbury,
 `step_chunked` and matrix-free conjugate gradients.
 
+## For coding agents
+
+Read these before you choose a solver or change settings. The defaults suit small problems,
+and the right choice depends on the number of residuals and parameters.
+
+1. [TUNING_GUIDE.md](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/TUNING_GUIDE.md): a runnable template, then tables by problem size and by symptom
+2. [LIMITATIONS.md](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/LIMITATIONS.md): known failures
+3. [AGENTS.md](https://raw.githubusercontent.com/PinnSpace/forward-laplacian-torch/main/AGENTS.md): rules for validation, benchmarks and changes to this repository
+
 ## Benchmarks
 
 How much error remains after three seconds of training? Both methods start
@@ -92,25 +101,27 @@ Shading shows the middle half of the runs. Lower is better.
 
 [Time to target, fidelity, delta and parameter errors](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/domains.md) · [Raw runs](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/results/domains.json)
 
-### Reproduce the results
+### Run the comparison yourself
 
-From a checkout of [the repository](https://github.com/PinnSpace/forward-laplacian-torch),
-install the benchmark dependencies and choose a command.
+Every problem has a known solution, and the error is measured against it. The benchmarks are
+in the repository, not in the pip package. They run on an NVIDIA GPU if PyTorch finds one,
+otherwise on the CPU.
 
 ```bash
-python -m pip install -e ".[dev,bench]"
-python reproduce.py --check          # CPU checks, no training
-python reproduce.py                  # Four problems, CUDA
-python reproduce.py --suite domains  # Three applications, CUDA
+git clone https://github.com/PinnSpace/forward-laplacian-torch
+cd forward-laplacian-torch
+python -m pip install -e ".[bench]"
+python reproduce.py --check  # Under a minute: checks equations and gradients, no training
+python reproduce.py          # A few minutes: trains on the four problems above and prints a table
 ```
 
-New runs write reports and raw data under `reproductions/`. The [benchmark index](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/README.md)
-links to the scripts, equations and measurement protocols. See [known failure cases](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/LIMITATIONS.md)
-for an example where fixed-point LM loses to Adam.
+Errors depend on the hardware, because a faster machine takes more steps in three seconds.
+The [benchmark guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/README.md) covers the second study, equations and
+limits. See [known failure cases](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/LIMITATIONS.md) for an example where LM loses to Adam.
 
 ## Development
 
-Run `python -m pytest` and `python -m ruff check .` from the checkout.
+Install with `python -m pip install -e ".[dev,bench]"`. Run `python -m pytest` and `python -m ruff check .`
 See [AGENTS.md](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/AGENTS.md) for implementation and validation guidance.
 
 [MIT license](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/LICENSE) · [Citation](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/CITATION.cff)

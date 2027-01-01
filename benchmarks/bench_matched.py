@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import subprocess
 import time
 
@@ -94,14 +95,16 @@ def problem(name, seed, device="cuda"):
     return net, blocks, score, check
 
 
-def run(name, seed, cfg, limit=BUDGET):
-    net, blocks, score, check = problem(name, seed)
+def run(name, seed, cfg, limit=BUDGET, device="cuda"):
+    net, blocks, score, check = problem(name, seed, device)
     if seed == 44:
         check()
     params = list(net.parameters())
+    cuda = device == "cuda"
 
     def now():
-        torch.cuda.synchronize()
+        if cuda:
+            torch.cuda.synchronize()
         return time.perf_counter()
 
     start = now()
@@ -114,7 +117,7 @@ def run(name, seed, cfg, limit=BUDGET):
             steps += 1
     else:
         lr, frac = cfg
-        opt = torch.optim.Adam(params, lr=lr, fused=True)
+        opt = torch.optim.Adam(params, lr=lr, fused=cuda)
 
         def backward():
             net.zero_grad(set_to_none=True)
@@ -122,7 +125,7 @@ def run(name, seed, cfg, limit=BUDGET):
             loss.backward()
             return loss.detach()
 
-        replay = graph_call(backward)
+        replay = graph_call(backward) if cuda else backward
 
         def closure():
             nonlocal calls
@@ -162,8 +165,8 @@ def run(name, seed, cfg, limit=BUDGET):
     )
 
 
-def main(output=None, metadata=None):
-    torch.set_num_threads(8)
+def main(output=None, metadata=None, device="cuda"):
+    torch.set_num_threads(min(8, os.cpu_count() or 8))
     torch.set_default_dtype(torch.float64)
     rows = []
     env = environment()
@@ -183,16 +186,16 @@ def main(output=None, metadata=None):
 
     for i, name in enumerate(CASES):
         for cfg in [None, CONFIGS[0]]:
-            run(name, 44, cfg, 0.35)
+            run(name, 44, cfg, 0.35, device)
         trials = []
         for cfg in CONFIGS:
-            row = run(name, 43, cfg)
+            row = run(name, 43, cfg, device=device)
             record(row)
             trials.append(row)
         best = min(trials, key=lambda r: r["error"])["config"]
         for seed in range(3):
             for cfg in [None, best] if (seed + i) % 2 else [best, None]:
-                record(run(name, seed, cfg))
+                record(run(name, seed, cfg, device=device))
 
 
 if __name__ == "__main__":

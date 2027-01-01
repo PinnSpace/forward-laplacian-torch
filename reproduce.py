@@ -1,4 +1,4 @@
-"""Check reference solutions or rerun the published CUDA comparisons in a new folder."""
+"""Check the analytic solutions or rerun the published comparisons in a new folder, on CUDA or CPU."""
 
 import argparse
 import hashlib
@@ -53,9 +53,11 @@ def report(folder, name, reader):
         "",
         f"[Raw runs and source hashes]({raw.name})",
         "",
-        f"{env['gpu']} / {env['cpu']} / {env['os']} / FP64 / {env['threads']} threads",
+        f"Ran on {env['device']} / {env.get('gpu', 'no GPU')} / {env['cpu']} / {env['os']}",
         "",
-        f"PyTorch {env['torch']} / CUDA {env['cuda']} / Python {env['python']} / {env['date']}",
+        f"FP64 / {env['threads']} CPU threads",
+        "",
+        f"PyTorch {env['torch']} / CUDA {env.get('cuda', 'none')} / Python {env['python']} / {env['date']}",
         "",
         f"Revision `{env['revision']}` / local changes {env.get('dirty', 'unknown')}",
         "",
@@ -122,7 +124,10 @@ def main():
         action="store_true",
         help="Check all seven problems and saved records on CPU, without training",
     )
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="auto prefers CUDA")
     args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     import bench_domains
     import bench_matched
     import report_domains
@@ -145,17 +150,22 @@ def main():
                 list(reader.validate(data))
         print("Both archived datasets passed structural checks.")
         return
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA required for timings. Run python reproduce.py --check for CPU verification.")
+    available = torch.cuda.is_available()
+    if args.device == "cuda" and not available:
+        raise SystemExit("PyTorch finds no CUDA device. Use --device cpu.")
+    device = "cuda" if available and args.device != "cpu" else "cpu"
+    if device == "cpu":
+        print("Running on CPU. Errors will differ from the published CUDA results.", flush=True)
     folder = ROOT / "reproductions" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     folder.mkdir(parents=True, exist_ok=False)
     print("Results:", folder, flush=True)
-    meta = metadata()
+    meta = dict(metadata(), device=device)
     for name, (runner, reader) in suites.items():
         if args.suite in (name, "all"):
-            runner.main(folder / f"{name}.json", meta)
+            runner.main(folder / f"{name}.json", meta, device)
             report(folder, name, reader)
-            print("Verified report:", folder / f"{name}.md", flush=True)
+            print("\n" + (folder / f"{name}.md").read_text(encoding="utf8"), flush=True)
+            print("Saved:", folder / f"{name}.md", flush=True)
 
 
 if __name__ == "__main__":

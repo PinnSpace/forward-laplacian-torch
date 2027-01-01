@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import subprocess
 import time
 
@@ -126,18 +127,21 @@ def problem(case, seed, device="cuda"):
     return net, blocks, score, extra, check
 
 
-def run(case, seed, cfg, budget=BUDGET):
-    net, blocks, score, extra, check = problem(case, seed)
+def run(case, seed, cfg, budget=BUDGET, device="cuda"):
+    net, blocks, score, extra, check = problem(case, seed, device)
     if seed == 44:
         check()
     params = list(net.parameters())
+    cuda = device == "cuda"
 
     def now():
-        torch.cuda.synchronize()
+        if cuda:
+            torch.cuda.synchronize()
         return time.perf_counter()
 
     curve = [[0.0, score()]]
-    torch.cuda.reset_peak_memory_stats()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
     start = now()
     elapsed = 0.0
     tick = 1
@@ -161,7 +165,7 @@ def run(case, seed, cfg, budget=BUDGET):
             sample()
     else:
         lr, fraction = cfg
-        opt = torch.optim.Adam(params, lr=lr, fused=True)
+        opt = torch.optim.Adam(params, lr=lr, fused=cuda)
 
         def backward():
             net.zero_grad(set_to_none=True)
@@ -169,7 +173,7 @@ def run(case, seed, cfg, budget=BUDGET):
             loss.backward()
             return loss.detach()
 
-        replay = graph_call(backward)
+        replay = graph_call(backward) if cuda else backward
 
         def closure():
             nonlocal calls
@@ -207,14 +211,14 @@ def run(case, seed, cfg, budget=BUDGET):
         switch=switch,
         steps=steps,
         calls=calls,
-        peak_mib=torch.cuda.max_memory_allocated() / 2**20,
+        peak_mib=torch.cuda.max_memory_allocated() / 2**20 if cuda else None,
         **extra(),
     )
 
 
-def main(output=None, metadata=None):
+def main(output=None, metadata=None, device="cuda"):
     torch.set_default_dtype(torch.float64)
-    torch.set_num_threads(8)
+    torch.set_num_threads(min(8, os.cpu_count() or 8))
     rows = []
     env = environment()
     if metadata is None:
@@ -231,16 +235,16 @@ def main(output=None, metadata=None):
 
     for i, case in enumerate(CASES):
         for cfg in [None, CONFIGS[0]]:
-            run(case, 44, cfg, 0.45)
+            run(case, 44, cfg, 0.45, device)
         trials = []
         for cfg in CONFIGS:
-            row = run(case, 43, cfg)
+            row = run(case, 43, cfg, device=device)
             save(row)
             trials.append(row)
         best = min(trials, key=lambda r: r["error"])["config"]
         for seed in range(5):
             for cfg in [None, best] if (seed + i) % 2 else [best, None]:
-                save(run(case, seed, cfg))
+                save(run(case, seed, cfg, device=device))
 
 
 if __name__ == "__main__":
