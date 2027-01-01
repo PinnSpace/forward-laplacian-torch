@@ -45,6 +45,8 @@ with torch.no_grad():
     print((net(test) - torch.sin(math.pi * test)).abs().max().item())
 ```
 
+It prints the largest error, about 1e-5 or smaller, after a few seconds on a CPU.
+
 **Before tuning a new problem**, read the [tuning guide](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md).
 Count scalar residuals and trainable parameters. When parameters outnumber
 residuals, try fresh points between steps and monitor error on unseen points.
