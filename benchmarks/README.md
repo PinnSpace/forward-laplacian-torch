@@ -1,42 +1,113 @@
 # Benchmarks
 
-These benchmarks compare two complete ways to train a physics-informed neural network (PINN).
+**How quickly can a PINN reach 1% relative error on unseen points?** Across three
+applications, fltorch reached that target in **15 of 15 runs**, all within
+0.77 seconds. Adam followed by L-BFGS reached it in **1 of 15 runs** within
+the five-second budget.
 
-| | Derivatives | Optimiser |
-|---|---|---|
-| **fltorch** | Forward Laplacian | Levenberg–Marquardt (LM), default settings |
-| **Baseline** | Nested PyTorch autograd | Adam, then L-BFGS, tuned on a separate seed |
+[Time to accuracy](#time-to-accuracy) · [Three-second comparison](#error-after-three-seconds) ·
+[Quantum mechanics](#quantum-mechanics) · [Step timing](#step-timing) ·
+[When Adam wins](#when-adam-wins) · [Reproduce](#reproduce)
 
-Both start from the same weights and the same training points. The score is the relative
-L² error against a known solution, on points that were never used for training.
+## Time to accuracy
 
-## Results
+Both main studies pair initial weights and training data on an RTX 2080 in FP64.
+**fltorch** uses Forward Laplacian and Levenberg–Marquardt (LM).
+**The baseline** uses nested PyTorch autograd and Adam followed by L-BFGS,
+with the learning rate and switch time tuned on a separate seed.
+Changing both components means these runs measure the complete training methods.
 
-### How much error is left after 3 seconds?
+| Application | Median time to 1% with LM | LM hits | Baseline hits | Final error, LM | Final error, baseline |
+|---|---:|---:|---:|---:|---:|
+| Schrödinger soliton | 0.51 s | 5/5 | 1/5 | 0.00312% | 1.43% |
+| Five-asset basket call | 0.75 s | 5/5 | 0/5 | 0.119% | 3.38% |
+| Inverse Navier–Stokes, noisy data | 0.26 s | 5/5 | 0/5 | 0.243% | 1.22% |
 
-Four problems, three seeds. LM had the lower error in all 12 paired runs.
+A hit is the first recorded crossing, which can be temporary. The only baseline
+hit came at 4.80 s on the soliton. Final errors are median relative L² errors
+on 16,384 unseen points after five seconds, across five test seeds.
 
-![Error after three seconds on four problems](results/matched.png)
+![Relative field error over five seconds for the soliton, basket call and flow](results/domains.png)
 
-[Table, equations and protocol](results/matched.md) · [All 40 runs](results/matched.json)
+### What did the networks recover?
 
-### How long does it take to reach a given error?
+- **Quantum mechanics.** At the final simulated time, median wavefunction error
+  was 0.00431% with LM and 2.04% with the baseline.
+- **Finance.** The median error in option price sensitivity (Delta) was 0.875%
+  with LM and 11% with the baseline.
+- **Fluid dynamics.** From 512 noisy velocity observations, LM recovered viscosity
+  with 4.56% median error versus 71.1% for the baseline. Even the smaller value
+  is much larger than the 0.243% velocity error.
 
-Three problems, five seeds, 5 seconds each. LM reached 1% error within 0.8 seconds in all
-15 runs. The baseline reached it in 1 of 15.
+[Equations, seed ranges and target crossings](results/domains.md) · [All 48 runs including tuning](results/domains.json)
 
-![Error over training time on three problems](results/domains.png)
+## Error after three seconds
 
-[Tables, equations and protocol](results/domains.md) · [All 48 runs](results/domains.json)
+LM had lower held-out error in **all 12 paired runs**. Each row uses three test
+seeds and 8,192 unseen points. The flow problem here uses 256 noise-free velocity
+observations, so its scores are separate from the noisy experiment above.
 
-## What the results do and do not show
+| Problem | LM | Adam → L-BFGS | Baseline error / LM error |
+|---|---:|---:|---:|
+| Viscous Burgers (1D) | 0.0000462% | 0.023% | 498× |
+| Free Schrödinger (1D) | 0.0294% | 37% | 1,258× |
+| Poisson (8D) | 0.201% | 3.08% | 15× |
+| Inverse Navier–Stokes (2D) | 0.0124% | 1.96% | 157× |
 
-- They show accuracy for a fixed, short training time on small networks (two hidden layers
-  of 24 units), smooth or low-dimensional problems and one GPU (RTX 2080, FP64).
-- The derivatives **and** the optimiser differ, so the results do not say how much each contributes.
-- A lower error after a fixed time is not a speedup factor. Use the time-to-error tables for speed.
-- Three or five seeds show the spread. They are not a test of statistical significance.
-- LM can also lose. See [a 100-dimensional case where Adam wins](../LIMITATIONS.md#sampling-and-generalisation).
+Ratios use unrounded median relative L² errors. They describe accuracy at the
+deadline. A 1,258× error ratio does **not** mean training was 1,258× faster.
+
+[Figure](results/matched.png) · [Equations and protocol](results/matched.md) · [All 40 runs including tuning](results/matched.json)
+
+## Quantum mechanics
+
+The archive includes two other questions beyond the short free-particle and soliton tests.
+
+**Can the model follow a moving wave packet?** The harmonic oscillator runs split
+the interval from 0 to π into six successive windows, with 60 LM steps per window.
+Errors cover all six windows. These are FP64 medians over three seeds from the
+[version audit](archive/audit/audit.md#training) at revision `8087727`.
+
+| Harmonic oscillator | LM | Adam → L-BFGS |
+|---|---:|---:|
+| 1D, CPU | 0.237% in 7.48 s | 82.289% in 7.51 s |
+| 2D, GPU | 1.974% in 10.82 s | 96.880% in 10.85 s |
+
+The audit tuned the Adam learning rate and fixed the switch at half the budget.
+These runs cover half an oscillation period. They do not establish long-term stability.
+
+**Can the model handle 100 coupled oscillators?** A network shared across
+neighbouring pairs estimated the ground state of a ring. Across three seeds,
+60 LM steps took a median 2.66 s and gave 3.00% median relative L² error in
+the gradient of the log wavefunction. This is a stationary problem.
+[Model and training script](archive/scripts/bench_qm_ring.py) · [Raw runs](archive/studies/qm_ring_comparison.json)
+
+## Step timing
+
+To isolate the cost of computing derivatives, the [contraction experiment](../TUNING_GUIDE.md#mlp-contractions)
+kept Adam and the sampled points paired and toggled two fltorch optimisations.
+These FP32 timings include sampling and the optimiser update on an RTX 2080.
+
+| Operator | Speedup per Adam step across three runs |
+|---|---:|
+| Full Laplacian | 3.44–3.55× |
+| Laplacian over five coordinates | 3.59–3.85× |
+| Diffusion with five columns per point | 7.37–7.81× |
+
+Each run used five warmup steps and the median of 15 measured steps.
+[Timing script](timing/bench_contractions.py) · [More timing experiments](timing/README.md)
+
+## When Adam wins
+
+On 100D Poisson with fixed training points, LM reached a training loss of
+1.33e-12 but had **63.5% test error**, compared with **53.9% for Adam**.
+Refreshing points every step changed those errors to **6.73% and 46.5%**.
+Both methods used Forward Laplacian in FP32 for five seconds. This was one run
+per setting. [Sampling study and limitations](../LIMITATIONS.md#sampling-and-generalisation)
+
+The two main suites use small networks with two hidden layers of 24 units on
+one GPU. Three to five seeds give a limited view of variability. The archived
+experiments use different protocols and are separate from the 88 runs below.
 
 ## Reproduce
 
