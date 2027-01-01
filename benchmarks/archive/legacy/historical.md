@@ -2,7 +2,7 @@
 
 The baseline tables below use an Intel i7-9700K (8 threads), NVIDIA RTX 2080
 8 GB, Windows 11, Python 3.13.5 and PyTorch 2.11.0+cu128. See
-[`benchmarks/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/bench.py) and [the recorded tables](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/tables.md).
+[`benchmarks/archive/scripts/bench.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/scripts/bench.py) and [the recorded tables](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/tables.md).
 The convergence runs used version 0.1.1 without the mixed-precision solver.
 The [CUDA comparisons](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md#benchmark-your-setup) separately measure
 graph replay, fused kernels and batched CG products.
@@ -63,7 +63,7 @@ With `N ≫ P` the memory of `step` is set by the Jacobian, that of `step_chunke
 
 ### Stress tests
 
-[`benchmarks/ml_stress.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/ml_stress.py) runs harder cases, [before](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/ml_stress_baseline.json) and [after](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/ml_stress_after.json) the changes since version 0.3.0. Time per call or step / peak memory; one seed unless stated otherwise.
+[`benchmarks/archive/scripts/ml_stress.py`](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/scripts/ml_stress.py) runs harder cases, [before](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/ml_stress_baseline.json) and [after](https://github.com/PinnSpace/forward-laplacian-torch/blob/main/benchmarks/archive/legacy/ml_stress_after.json) the changes since version 0.3.0. Time per call or step / peak memory; one seed unless stated otherwise.
 
 | case | before | after |
 |---|---:|---:|

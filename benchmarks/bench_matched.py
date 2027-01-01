@@ -5,10 +5,9 @@ import math
 import subprocess
 import time
 
-import bench
 import torch
-from bench_audit import graph_call
-from bench_inverse_ns import exact
+from shared import ROOT, environment, graph_call, vortex  # isort: split
+
 from common import autograd_derivatives, mean_square
 
 import fltorch as fl
@@ -42,7 +41,7 @@ def problem(name, seed, device="cuda"):
         if name == "Schrodinger":
             theta = math.pi**2 * t / 2
             return torch.sin(math.pi * z) * torch.cat([torch.cos(theta), -torch.sin(theta)], 1)
-        return exact(x, 0.6)
+        return vortex(x, 0.6)
 
     x = draw(1024)
     b = draw(256)
@@ -167,7 +166,7 @@ def main(output=None, metadata=None):
     torch.set_num_threads(8)
     torch.set_default_dtype(torch.float64)
     rows = []
-    env = bench.environment()
+    env = environment()
     if metadata is None:
         env["revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     else:
@@ -178,7 +177,7 @@ def main(output=None, metadata=None):
         print(row, flush=True)
         assert math.isfinite(row["error"])
         rows.append(row)
-        (output or bench.ROOT / "results" / "matched.json").write_text(
+        (output or ROOT / "results" / "matched.json").write_text(
             json.dumps(dict(environment=env, budget=BUDGET, rows=rows), indent=2)
         )
 

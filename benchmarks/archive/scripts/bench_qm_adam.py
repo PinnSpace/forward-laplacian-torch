@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from ml_stress import OscillatorRing, default_dtype, fl, mlp, relative_l2
 
-RESULTS = Path(__file__).parent / "archive" / "studies"
+RESULTS = Path(__file__).resolve().parents[1] / "studies"
 RATES = (0.0003, 0.001, 0.003, 0.01, 0.03, 0.05, 0.1)
 
 

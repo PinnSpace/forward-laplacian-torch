@@ -229,7 +229,7 @@ PyTorch allocation rose from 52 to 98 MiB. The comparison used seven paired
 steps starting from the same weights and damping after two warmups. The median
 relative difference in loss after a step was 0.70%, with a maximum of 1.46%.
 
-Run `python -m benchmarks.bench_chunked_cg` for paired timings and loss differences,
+Run `python benchmarks/timing/bench_chunked_cg.py` for paired timings and loss differences,
 or append `--target` to compare independent runs to a training loss below 1e-4.
 In the independent runs, both reached the target in nine steps. Elapsed time
 fell from 9.16 s to 2.78 s, with final losses of 4.86e-5 and 5.10e-5 respectively.
@@ -296,7 +296,7 @@ of up to 16 entries, falling back to individual columns if batching fails.
 Separate scalar parameters cannot share a batch. Both the dense Jacobian and
 cached factors use this shortcut.
 
-Run `python -m benchmarks.bench_coefficients` for an inverse reaction problem
+Run `python benchmarks/timing/bench_coefficients.py` for an inverse reaction problem
 with a float32 tanh network of widths 1, 32, 32, 1 and 512 points. The script
 alternates the order of the two methods, starting each pair from the same
 weights and damping. On an RTX 2080 with PyTorch 2.11.0+cu128, three runs
@@ -323,7 +323,7 @@ matrices and rank-deficient weights. On CPU the same shortcut handles a partial
 Laplacian with `grad=True`. Both require at least twice as many propagated directions
 as first-layer outputs and use the batch-size threshold below.
 
-**CPU timings.** [`bench_paths.py`](benchmarks/bench_paths.py) used 1,024 points,
+**CPU timings.** [`bench_paths.py`](benchmarks/timing/bench_paths.py) used 1,024 points,
 float32 and four CPU threads. The table compares the original implementation
 at `bb2c9e7` with the shortcuts using the same script. Each median covers 15 runs
 after three warmups, including backward through all three outputs and excluding
@@ -374,7 +374,7 @@ float32 or float64 points and no hooks. Pass the network directly and leave
 `fused=False`. LM's layer hooks disable these shortcuts during linearisation.
 The algebra is exact, but the order of floating-point operations changes.
 
-[`bench_contractions.py`](benchmarks/bench_contractions.py) on an RTX 2080 with
+[`bench_contractions.py`](benchmarks/timing/bench_contractions.py) on an RTX 2080 with
 PyTorch 2.11.0+cu128, float32 tanh, `grad=True`. Each median covers 15 calls
 after four warmups. The baseline disables only these two contractions, keeping
 QR available. Each training measurement includes forward and backward on the
@@ -388,7 +388,7 @@ additional PyTorch allocation during that measurement.
 | Full Laplacian | 8192 | 128, 32, 256, 1 | 9.32 → 1.99 | 25.38 → 7.85 | 3.23× | 959 → 144 |
 
 To include sampling and optimization, run
-`python -m benchmarks.bench_contractions --adam`. It starts from identical
+`python benchmarks/timing/bench_contractions.py --adam`. It starts from identical
 weights and draws the same sequence of fresh points for both paths. It minimizes
 the mean square of `Lu + x · grad(u) - u + 1`, using `sigma = diag(x) F` with
 five columns in the diffusion case. Each run uses five warmup steps and the
@@ -484,7 +484,7 @@ Use ordinary `forward_laplacian` for Levenberg-Marquardt, hooks, autocast, varia
 shapes, higher-order autograd or models whose control flow depends on the data.
 CUDA graphs reserve memory for intermediate results while the callable is alive.
 
-Run `python benchmarks/bench_cuda.py` to compare the same network and inputs with
+Run `python benchmarks/timing/bench_cuda.py` to compare the same network and inputs with
 and without capture. The script checks all outputs, parameter gradients and the
 weights after 55 fused Adam steps. It reports setup separately and times the median
 of 50 synchronized calls after five warmups. Capture helps most when the cost of
@@ -524,7 +524,7 @@ Compilation happens once per device and input dimension per process. It uses
 private PyTorch NVRTC helpers tested on PyTorch 2.11.0+cu128. If unavailable,
 the ordinary implementation remains accessible with the default settings.
 
-Run `python benchmarks/bench_fused.py` for separate timings of ordinary execution,
+Run `python benchmarks/timing/bench_fused.py` for separate timings of ordinary execution,
 fusion, graph replay and both together. It checks the outputs and gradients before
 measuring the median of 50 synchronized calls. Setup and compilation are excluded.
 The training measurement differentiates the mean squared Laplacian with respect
@@ -554,16 +554,16 @@ with older revisions, use the same benchmark script in both working trees.
 
 | Question | Command | What to compare |
 |---|---|---|
-| How fast are the automatic shortcuts? | `python -m benchmarks.bench_paths` | CPU and available CUDA timings. Run on each revision for a before/after comparison. |
-| How much do [MLP contractions](#mlp-contractions) save? | `python -m benchmarks.bench_contractions` | Time, CUDA memory and numerical differences with and without the contractions. Use `--device cpu` for CPU. |
-| Does graph setup pay for itself? | `python benchmarks/bench_cuda.py` | Setup time, evaluation, backward and a full Adam step |
-| Should I use fusion, replay or both? | `python benchmarks/bench_fused.py` | Four paths on the same network, checked against ordinary execution |
-| Should I group CG chunks? | `python -m benchmarks.bench_chunked_cg` | Whole LM steps, peak allocations, trial counts and loss differences |
-| Does grouping reach the same loss sooner? | `python -m benchmarks.bench_chunked_cg --target` | Independent runs from the same weights, up to 30 steps |
+| How fast are the automatic shortcuts? | `python benchmarks/timing/bench_paths.py` | CPU and available CUDA timings. Run on each revision for a before/after comparison. |
+| How much do [MLP contractions](#mlp-contractions) save? | `python benchmarks/timing/bench_contractions.py` | Time, CUDA memory and numerical differences with and without the contractions. Use `--device cpu` for CPU. |
+| Does graph setup pay for itself? | `python benchmarks/timing/bench_cuda.py` | Setup time, evaluation, backward and a full Adam step |
+| Should I use fusion, replay or both? | `python benchmarks/timing/bench_fused.py` | Four paths on the same network, checked against ordinary execution |
+| Should I group CG chunks? | `python benchmarks/timing/bench_chunked_cg.py` | Whole LM steps, peak allocations, trial counts and loss differences |
+| Does grouping reach the same loss sooner? | `python benchmarks/timing/bench_chunked_cg.py --target` | Independent runs from the same weights, up to 30 steps |
 
 ### CUDA timings
 
-These are [`bench_fused.py`](benchmarks/bench_fused.py) results on an RTX 2080 with
+These are [`bench_fused.py`](benchmarks/timing/bench_fused.py) results on an RTX 2080 with
 PyTorch 2.11.0+cu128. The network has four inputs, one output and tanh hidden
 layers of width 64. All four paths use float32 and `grad=False`. Times are median
 milliseconds after warmup, excluding compilation and graph setup. Backward rows
@@ -581,7 +581,7 @@ almost all the gain and still allowed variable batch sizes. Compare columns
 directly because the two speedups overlap. For a short run, divide setup time
 by the time saved per call to estimate how many calls repay setup.
 
-For a full training step, [`bench_cuda.py`](benchmarks/bench_cuda.py) measured
+For a full training step, [`bench_cuda.py`](benchmarks/timing/bench_cuda.py) measured
 5.384 ms with ordinary derivatives and 1.308 ms with replay at 1,024 points
 and four inputs. Both runs sampled fresh points and used PyTorch's fused Adam.
 The `fused=True` flag on Adam affects the optimizer only. To enable fltorch
@@ -601,7 +601,7 @@ kernel fusion as well, set it separately on `fl.capture_laplacian`.
 
 ## Where the numbers come from
 
-Codes such as S8 name cases in [`ml_stress.py`](benchmarks/ml_stress.py).
+Codes such as S8 name cases in [`ml_stress.py`](benchmarks/archive/scripts/ml_stress.py).
 The [stress tests](benchmarks/archive/legacy/ml_stress_after.json) and
 [baseline tables](benchmarks/archive/legacy/tables.md) ran on an i7-9700K and an RTX 2080
 with 8 GB. Results use one seed unless stated otherwise. A dagger (†) marks shorter runs

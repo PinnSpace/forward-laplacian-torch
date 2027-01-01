@@ -5,19 +5,17 @@ import math
 import subprocess
 import time
 
-import bench
 import torch
-from bench_audit import graph_call
-from bench_inverse_ns import exact as vortex
+from shared import ROOT, environment, graph_call, soliton, vortex  # isort: split
+
 from common import autograd_derivatives, mean_square
-from ml_stress import soliton
 
 import fltorch as fl
 
 CASES = {"NLS": (1, 2), "Basket": (5, 1), "Flow": (2, 3)}
 CONFIGS = [(lr, s) for lr in (0.003, 0.01, 0.03) for s in (0.2, 0.5)]
 BUDGET = 5.0
-OUT = bench.ROOT / "results" / "domains.json"
+OUT = ROOT / "results" / "domains.json"
 
 
 def basket(x):
@@ -218,7 +216,7 @@ def main(output=None, metadata=None):
     torch.set_default_dtype(torch.float64)
     torch.set_num_threads(8)
     rows = []
-    env = bench.environment()
+    env = environment()
     if metadata is None:
         env["revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     else:

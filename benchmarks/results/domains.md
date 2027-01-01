@@ -79,7 +79,7 @@ $$
 i\psi_t + \tfrac12\psi_{xx} + |\psi|^2\psi=0.
 $$
 
-The [reference](../ml_stress.py) is $\psi=\mathrm{sech}(x-t)e^{ix}$.
+The [reference](../shared.py) is $\psi=\mathrm{sech}(x-t)e^{ix}$.
 We prescribe the exact initial and endpoint values and fit real and imaginary
 channels. The field error includes phase. At $t=1$ we also integrate on 4,097
 equally spaced points by the trapezoidal rule. Fidelity is the squared magnitude
@@ -111,7 +111,7 @@ $$
 U_t+c(U\cdot\nabla)U+\nabla p=\nu\Delta U,\qquad \nabla\cdot U=0.
 $$
 
-The [travelling Taylor–Green vortex](../bench_inverse_ns.py) moves at speed 0.6.
+The [travelling Taylor–Green vortex](../shared.py) moves at speed 0.6.
 We generate 512 observations of velocity only, adding independent Gaussian noise
 with standard deviation 1% of each component's sample standard deviation (divisor 512).
 The field score uses clean velocities. We jointly estimate unrestricted coefficients

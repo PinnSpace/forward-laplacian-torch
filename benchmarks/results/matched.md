@@ -3,8 +3,27 @@
 The [README](../../README.md#benchmarks) compares two end-to-end training methods.
 [Raw runs](matched.json) include every tuning trial, elapsed times, update counts
 and the recovered coefficients. The [training script](../bench_matched.py)
-imports the graph capture helper from [bench_audit.py](../bench_audit.py) and
-the exact moving vortex from [bench_inverse_ns.py](../bench_inverse_ns.py).
+takes graph capture and the exact moving vortex from [shared.py](../shared.py).
+The scripts were not committed when these runs were recorded. See
+[the note on citing the numbers](../README.md#reproduce).
+
+## Results
+
+Median relative field error on 8,192 unseen points over three test seeds, with the median
+training time. Lower is better. Adam rate and switch time were chosen on a separate seed.
+
+<!-- matched:start -->
+| Problem | Adam then L-BFGS | fltorch LM | Adam rate | Switch at |
+|---|---:|---:|---:|---:|
+| Viscous Burgers (1D) | 0.023% (3.08 s) | 4.62e-05% (3.01 s) | 0.01 | 20% |
+| Free Schrödinger (1D) | 37% (3.07 s) | 0.0294% (3.02 s) | 0.01 | 50% |
+| Poisson (8D) | 3.08% (3.07 s) | 0.201% (3.01 s) | 0.01 | 50% |
+| Inverse Navier–Stokes (2D) | 1.96% (3.09 s) | 0.0124% (3.01 s) | 0.003 | 20% |
+
+LM had lower field error in **12 of 12 paired runs**.
+<!-- matched:end -->
+
+![Relative field error for both methods on four problems](matched.png)
 
 ## Problems
 

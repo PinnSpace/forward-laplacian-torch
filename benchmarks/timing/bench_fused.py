@@ -1,4 +1,4 @@
-"""Compare CUDA fusion and graph replay independently. Run python benchmarks/bench_fused.py."""
+"""Compare CUDA fusion and graph replay independently. Run python benchmarks/timing/bench_fused.py."""
 
 from functools import partial
 

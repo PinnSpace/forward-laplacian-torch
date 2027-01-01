@@ -1,4 +1,4 @@
-"""Recover convection and viscosity from velocity alone. Run python -m benchmarks.bench_inverse_ns."""
+"""Recover convection and viscosity from velocity alone. Add --dense for 2,048 observations."""
 
 import json
 import sys
@@ -8,23 +8,12 @@ from statistics import median
 
 import torch
 
-import fltorch as fl
+ARCHIVE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ARCHIVE.parent))
 
+from shared import vortex as exact  # noqa: E402
 
-def exact(x, speed, scale=1.0):
-    # Galilean translation at unit convection. For speed zero, rescaling
-    # pressure by scale gives a solution for every convection coefficient.
-    a, b, t = x.unbind(1)
-    a = a - speed * t
-    decay = torch.exp(-0.2 * t)
-    return torch.stack(
-        [
-            speed + torch.sin(a) * torch.cos(b) * decay,
-            -torch.cos(a) * torch.sin(b) * decay,
-            scale * 0.25 * (torch.cos(2 * a) + torch.cos(2 * b) - 2) * decay**2,
-        ],
-        1,
-    )
+import fltorch as fl  # noqa: E402
 
 
 def residual(net, x, c, nu):
@@ -98,9 +87,8 @@ def main():
             row = run(seed, speed, noise, nobs=2048 if dense else 256)
             print(row, flush=True)
             rows.append(row)
-            Path(__file__).with_name("archive").joinpath("studies").joinpath(
-                "inverse_ns_dense.json" if dense else "inverse_ns.json"
-            ).write_text(json.dumps(rows, indent=2))
+            name = "inverse_ns_dense.json" if dense else "inverse_ns.json"
+            (ARCHIVE / "studies" / name).write_text(json.dumps(rows, indent=2))
         group = rows[-3:]
         print(
             "Median relative errors (%) and seconds",

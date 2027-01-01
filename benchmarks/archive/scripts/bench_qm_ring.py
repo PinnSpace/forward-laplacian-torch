@@ -72,5 +72,5 @@ if __name__ == "__main__":
     results = {"torch": torch.__version__, "gpu": torch.cuda.get_device_name()}
     with default_dtype(torch.float64):
         results["runs"] = compare(20) + compare(100)
-    path = Path(__file__).parent / "archive" / "studies" / "qm_ring_comparison.json"
+    path = Path(__file__).resolve().parents[1] / "studies" / "qm_ring_comparison.json"
     path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

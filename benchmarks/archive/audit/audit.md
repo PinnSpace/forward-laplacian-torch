@@ -192,15 +192,15 @@ its current revision. Use the commands in order, one at a time. Rerunning
 replaces the corresponding audit output and leaves the original data intact.
 
 ```sh
-python benchmarks/bench_audit.py convergence
-python benchmarks/bench_audit.py adam
-python benchmarks/bench_audit.py more_seeds
-python benchmarks/bench_audit.py autograd
-python benchmarks/bench_audit.py hybrid
-python benchmarks/bench_audit.py derivatives
-python benchmarks/bench_audit.py paths
-python benchmarks/bench_audit.py linear
-python benchmarks/report_audit.py
+python benchmarks/archive/scripts/bench_audit.py convergence
+python benchmarks/archive/scripts/bench_audit.py adam
+python benchmarks/archive/scripts/bench_audit.py more_seeds
+python benchmarks/archive/scripts/bench_audit.py autograd
+python benchmarks/archive/scripts/bench_audit.py hybrid
+python benchmarks/archive/scripts/bench_audit.py derivatives
+python benchmarks/archive/scripts/bench_audit.py paths
+python benchmarks/archive/scripts/bench_audit.py linear
+python benchmarks/archive/scripts/report_audit.py
 ```
 
 The last command checks the raw data and regenerates the figure. The tables

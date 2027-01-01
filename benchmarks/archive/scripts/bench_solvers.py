@@ -1,4 +1,4 @@
-"""Matched-time solver comparison. Run python benchmarks/bench_solvers.py on CUDA."""
+"""Matched-time solver comparison. Run python benchmarks/archive/scripts/bench_solvers.py on CUDA."""
 
 import json
 import statistics
@@ -19,7 +19,7 @@ from ml_stress import (
     soliton,
 )
 
-OUT = Path(__file__).parent / "archive" / "studies" / "solver_comparison.json"
+OUT = Path(__file__).resolve().parents[1] / "studies" / "solver_comparison.json"
 CASES = {"helm4": 1.5, "poisson20": 1.5, "soliton": 1.5, "bs10": 1.5, "qm20": 1.0, "qm100": 2.65}
 RATES = (0.003, 0.01, 0.03)
 METHODS = ("LM", "Adam", "Adam+LBFGS")

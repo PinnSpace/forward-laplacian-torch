@@ -1,13 +1,14 @@
-"""Compare eager and captured Laplacians. Run python benchmarks/bench_cuda.py."""
+"""Compare eager and captured Laplacians. Run python benchmarks/timing/bench_cuda.py."""
 
 import copy
 import statistics
 import time
 
 import torch
-from bench import WIDTH
 
 import fltorch as fl
+
+WIDTH = 64
 
 
 def measure(fn, repeats=50):
@@ -44,7 +45,7 @@ def compare(n, d, mode):
         if mode == "evaluate":
             return lambda: derivatives(x)
         if mode == "train":
-            # Same loss and parameter subset as bench.derivative_call.
+            # Same loss and parameter subset as derivative_call in archive/scripts/bench.py.
             return lambda: torch.autograd.grad(derivatives(x).lap[:, 0].square().mean(), params[:-1])
         opt = torch.optim.Adam(params, lr=0.001, fused=True)
 

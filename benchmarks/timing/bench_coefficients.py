@@ -1,4 +1,4 @@
-"""Time LM with an unknown spatial reaction coefficient. Run python -m benchmarks.bench_coefficients."""
+"""Time LM with an unknown spatial reaction coefficient."""
 
 import copy
 import statistics

@@ -22,11 +22,11 @@ the test set. Resampling reversed the ordering. This is a diagnostic example,
 not a universal crossover rule or the tuned Adam to L-BFGS comparison.
 
 [Raw measurements](benchmarks/archive/studies/s8_sampling.json) ·
-[Implementation](benchmarks/ml_stress.py) ·
+[Implementation](benchmarks/archive/scripts/ml_stress.py) ·
 [Sampling advice](TUNING_GUIDE.md#collocation-points)
 
 To include these four cases in a full S8 run on CUDA, use
-`python benchmarks/ml_stress.py --cases S8 --out reproductions/s8.json`.
+`python benchmarks/archive/scripts/ml_stress.py --cases S8 --out reproductions/s8.json`.
 Compare the uncentered 100D rows named fixed or fresh points.
 The [original S8 archive](benchmarks/archive/legacy/ml_stress_after.json) used
 test seed 1, which overlapped the first fresh training seed. The new test
@@ -61,6 +61,6 @@ is not a speedup. Compare time to the same target and count failures.
 The geometric basket reduces analytically to mean log price. The flows are
 laminar. These benchmarks establish neither general high-dimensional scaling
 nor performance on turbulent observations or unseen families of PDEs.
-The [CPU check](benchmarks/README.md#independent-reproduction) tests analytic
+The [CPU check](benchmarks/README.md#reproduce) tests analytic
 PDE residuals and derivative consistency. Shared errors in boundary data,
 sampling or model assumptions still require independent scrutiny.

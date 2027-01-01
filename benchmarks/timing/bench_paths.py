@@ -1,4 +1,4 @@
-"""Time common derivative paths. Run with python -m benchmarks.bench_paths."""
+"""Time common derivative paths. Run with python benchmarks/timing/bench_paths.py."""
 
 import statistics
 import time

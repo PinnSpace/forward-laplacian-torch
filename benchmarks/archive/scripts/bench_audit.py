@@ -1,9 +1,8 @@
-"""Recheck the README workloads. Run from a Git checkout with the historical refs."""
+"""Archived comparison of releases (archive/audit). Run from a Git checkout with the historical refs."""
 
 import argparse
 import copy
 import functools
-import gc
 import importlib.util
 import statistics
 import subprocess
@@ -14,9 +13,10 @@ from pathlib import Path
 
 import bench
 import torch
+from shared import environment, graph_call
 
 fl = bench.fl
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 median = statistics.median
 
 
@@ -63,38 +63,6 @@ def convergence(save):
 def backward(net, lap):
     grads = torch.autograd.grad(lap.square().mean(), tuple(net.parameters())[:-1])
     return (lap.detach(), *grads)
-
-
-@functools.lru_cache(None)
-def capture_stream():
-    return torch.cuda.Stream()
-
-
-def graph_call(fn, *, collect=False):
-    stream = capture_stream() if collect else torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            fn()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    # Collection of a previous CUDA graph during capture invalidates the stream.
-    if collect:
-        gc.collect()
-    enabled = gc.isenabled()
-    try:
-        gc.disable()
-        with torch.cuda.graph(graph, stream=stream):
-            outputs = fn()
-    finally:
-        if enabled:
-            gc.enable()
-
-    def run():
-        graph.replay()
-        return outputs
-
-    return run
 
 
 def check(actual, reference):
@@ -471,7 +439,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(8)
     bench.RESULTS = ROOT / "benchmarks" / "archive" / "audit"
-    env = bench.environment()
+    env = environment()
     env["revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     print(env, flush=True)
     rows = []

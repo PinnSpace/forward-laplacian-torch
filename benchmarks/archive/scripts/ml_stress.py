@@ -1,9 +1,11 @@
 """Stress tests of fltorch on hard machine-learning and SciML cases, as one scoreboard.
 
-    python benchmarks/ml_stress.py                     # every case, printed only
-    python benchmarks/ml_stress.py --cases S1 S6a S7   # a subset; S6 selects S6a to S6e
-    python benchmarks/ml_stress.py --out               # also write archive/legacy/ml_stress_baseline.json
-    python benchmarks/ml_stress.py --devices cpu --out cpu_only.json
+From benchmarks/archive/scripts:
+
+    python ml_stress.py                     # every case, printed only
+    python ml_stress.py --cases S1 S6a S7   # a subset; S6 selects S6a to S6e
+    python ml_stress.py --out               # also write archive/legacy/ml_stress_baseline.json
+    python ml_stress.py --devices cpu --out cpu_only.json
 
 Cases:
     S1   forward Laplacian at high input dimension d (evaluate / train, grad on / off)
@@ -49,8 +51,9 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from bench import RESULTS, environment, peak_memory
+from bench import RESULTS, peak_memory
 from common import autograd_derivatives, train_adam
+from shared import environment, soliton
 from torch import nn
 
 import fltorch as fl
@@ -1199,13 +1202,6 @@ class OscillatorRing:
             fit = basis @ torch.linalg.lstsq(basis, target[:, None]).solution[:, 0]
             errors.append(relative_l2(fit, target))
         return errors[0], errors[1]
-
-
-def soliton(z: torch.Tensor, c=1.0) -> torch.Tensor:
-    """Real and imaginary part of ``sech(x - c t) exp(i (c x + (1 - c^2) t / 2))``."""
-    x, t = z[:, 0], z[:, 1]
-    envelope, phase = 1 / torch.cosh(x - c * t), c * x + 0.5 * (1 - c**2) * t
-    return torch.stack([envelope * torch.cos(phase), envelope * torch.sin(phase)], 1)
 
 
 def nls_residual(psi, dt, dxx):

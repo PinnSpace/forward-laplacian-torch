@@ -1,4 +1,4 @@
-"""Compare whole matrix-free LM steps. Run python -m benchmarks.bench_chunked_cg [--target]."""
+"""Compare whole matrix-free LM steps. Run python benchmarks/timing/bench_chunked_cg.py [--target]."""
 
 import argparse
 import copy

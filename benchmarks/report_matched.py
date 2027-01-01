@@ -1,4 +1,4 @@
-"""Validate paired runs and refresh the README figures and table."""
+"""Validate paired runs and refresh the figure and the tables in README.md and matched.md."""
 
 import json
 import math
@@ -94,13 +94,13 @@ def main():
     ax.tick_params(length=0, which="both", pad=7)
     fig.legend(loc="lower center", ncol=2, frameon=False)
     fig.savefig(OUT / "matched.png", dpi=160)
-    path = HERE.parent / "README.md"
-    text = path.read_text(encoding="utf8")
     start = "<!-- matched:start -->"
     end = "<!-- matched:end -->"
-    a = text.index(start) + len(start)
-    b = text.index(end, a)
-    path.write_text(text[:a] + "\n" + "\n".join(table) + "\n" + text[b:], encoding="utf8")
+    for path in [HERE.parent / "README.md", OUT / "matched.md"]:
+        text = path.read_text(encoding="utf8")
+        a = text.index(start) + len(start)
+        b = text.index(end, a)
+        path.write_text(text[:a] + "\n" + "\n".join(table) + "\n" + text[b:], encoding="utf8")
 
 
 if __name__ == "__main__":

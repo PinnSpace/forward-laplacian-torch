@@ -8,7 +8,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.ticker import PercentFormatter
 
-HERE = Path(__file__).resolve().parent / "archive" / "audit"
+HERE = Path(__file__).resolve().parents[1] / "audit"
 PROBLEMS = {
     "helmholtz-4d": "4D Helmholtz  ·  GPU",
     "schrodinger-1d": "1D Schrödinger  ·  CPU",
