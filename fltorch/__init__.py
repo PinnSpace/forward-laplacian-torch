@@ -1,7 +1,6 @@
 """Forward-mode Laplacians and damped Gauss-Newton optimisation for PyTorch.
 
-Run ``python -m fltorch.guide`` for the decision table and
-``python -m fltorch.guide tuning`` for detailed tuning recommendations.
+Tuning guide: https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md
 """
 
 from .cuda import capture_laplacian

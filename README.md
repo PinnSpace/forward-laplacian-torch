@@ -53,14 +53,6 @@ residuals, try fresh points between steps and monitor error on unseen points.
 Keep each batch fixed during a step. For large systems, compare Woodbury,
 `step_chunked` and matrix-free conjugate gradients.
 
-The installed guides are available offline to users and coding agents.
-
-```bash
-python -m fltorch.guide
-python -m fltorch.guide tuning
-python -m fltorch.guide limits
-```
-
 ## Benchmarks
 
 How much error remains after three seconds of training? Both methods start

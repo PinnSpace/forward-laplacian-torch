@@ -4,9 +4,8 @@ Read the [tuning guide](TUNING_GUIDE.md#where-to-start) and [failure cases](LIMI
 before choosing a solver. Keep the published protocol unchanged when reproducing a result.
 Use the choices below for a new problem or a separately labelled tuning experiment.
 
-If using an installed wheel, read `python -m fltorch.guide tuning` and
-`python -m fltorch.guide limits`. The benchmark commands below require a checkout
-of https://github.com/PinnSpace/forward-laplacian-torch. For an application
+The benchmark commands below require a checkout of
+https://github.com/PinnSpace/forward-laplacian-torch. For an application
 using the installed library, work in its own environment and skip checkout-only commands.
 
 ## Verify first

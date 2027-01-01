@@ -24,6 +24,7 @@ dynamic = ["version"]
 
 [project.urls]
 Repository = "https://github.com/PinnSpace/forward-laplacian-torch"
+"Tuning guide" = "https://github.com/PinnSpace/forward-laplacian-torch/blob/main/TUNING_GUIDE.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -37,9 +38,6 @@ version = { attr = "fltorch.__version__" }
 
 [tool.setuptools.package-data]
 fltorch = ["py.typed"]
-
-[tool.setuptools.data-files]
-"share/forward-laplacian-torch" = ["AGENTS.md", "TUNING_GUIDE.md", "LIMITATIONS.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
