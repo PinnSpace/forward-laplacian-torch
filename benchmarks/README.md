@@ -1,13 +1,61 @@
 # Benchmarks
 
+**Black–Scholes with 100 correlated assets.** On an RTX 2080, fltorch priced
+a geometric basket call with **0.343% relative L² error in 4.19 seconds** of
+training. Using five common risk factors cut training time from 8.29 s and
+made the PDE residual **27.1× faster** to evaluate.
+
 **How quickly can a PINN reach 1% relative error on unseen points?** Across three
 applications, fltorch reached that target in **15 of 15 runs**, all within
 0.77 seconds. Adam followed by L-BFGS reached it in **1 of 15 runs** within
 the five-second budget.
 
+[Black–Scholes](#black-scholes-with-10-and-100-assets) ·
 [Time to accuracy](#time-to-accuracy) · [Three-second comparison](#error-after-three-seconds) ·
 [Quantum mechanics](#quantum-mechanics) · [Step timing](#step-timing) ·
 [When Adam wins](#when-adam-wins) · [Reproduce](#reproduce)
+
+## Black-Scholes with 10 and 100 assets
+
+The network takes every asset's log price and the time to maturity as inputs.
+For 100 assets, the covariance matrix is 100 × 100. When five factors drive
+the prices, the same covariance can be supplied as a 100 × 5 matrix $F$ with
+$A = FF^\top$. This lets fltorch propagate just five diffusion directions.
+
+### Training and pricing accuracy
+
+Both implementations use fltorch and the same rank-five covariance. Each
+FP64 run used 100 Levenberg–Marquardt (LM) steps on an RTX 2080. Errors are
+relative L² price errors against the analytical solution on 20,000 unseen points.
+
+| Assets | Covariance input | Median LM step | Total training | Price error |
+|---:|---|---:|---:|---:|
+| 10 | Dense matrix | 20.55 ms | 2.32 s | 0.329% |
+| 10 | Five factors | 19.59 ms | 2.22 s | 0.326% |
+| 100 | Dense matrix | 72.66 ms | 8.29 s | 0.328% |
+| 100 | Five factors | 38.43 ms | 4.19 s | 0.343% |
+
+For 100 assets the median step was **1.89× faster**. A separate **full-rank**
+100-asset problem reached **0.212% error in 7.89 s** using the dense matrix.
+Each configuration ran once. The geometric payoff admits a reduction to the
+mean log price, so these results do not establish performance on arbitrary baskets.
+
+### Cost of evaluating the PDE residual
+
+| Assets | CPU speedup | CUDA speedup | CUDA time, dense → factored | Peak additional CUDA memory |
+|---:|---:|---:|---:|---:|
+| 10 | 2.4× | 3.1× | 7.35 → 2.40 ms | 126 → 54 MiB |
+| 100 | 19.5× | **27.1×** | 72.36 → 2.67 ms | 1,026 → 54 MiB |
+
+This separate test evaluates the residual without backpropagation on 256 CPU
+or 2,048 GPU points using two 128-unit hidden layers. Training above uses two
+64-unit layers and 1,536 fresh residuals per step, including analytical values
+near maturity and at the boundaries. The 100-asset training network has 10,753
+parameters. A full step also builds the Jacobian and solves the LM system.
+
+[Archived S10 measurements](archive/legacy/ml_stress_after.json) ·
+[Basket model and experiment](archive/scripts/ml_stress.py) ·
+[Using the covariance factor](../TUNING_GUIDE.md#correlated-diffusion)
 
 ## Time to accuracy
 
